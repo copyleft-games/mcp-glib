@@ -1,5 +1,7 @@
-# Build directory
+# Build directories (build/, and per-backend or per-host ones such as
+# build-gtk4/ that embedding projects create)
 build/
+build*/
 
 # Object files
 *.o
