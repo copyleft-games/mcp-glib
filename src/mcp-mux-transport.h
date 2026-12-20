@@ -104,6 +104,13 @@ void mcp_mux_transport_dispatch_frame (McpMuxTransport *self,
  * appropriate "state-changed" transition.  This is intended to be
  * called by the host as the underlying carrier becomes ready or tears
  * down.
+ *
+ * %FALSE is remembered until the next %TRUE: while the host says the
+ * carrier is down, mcp_transport_connect_async() fails with
+ * %MCP_ERROR_CONNECTION_CLOSED instead of advancing the state.  A
+ * transport the host has said nothing about is advanced to
+ * %MCP_TRANSPORT_STATE_CONNECTED by connect_async(), so an MCP layer may
+ * be started before the carrier is ready.
  */
 void mcp_mux_transport_set_connected (McpMuxTransport *self,
                                       gboolean         connected);

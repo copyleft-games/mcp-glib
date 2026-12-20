@@ -507,6 +507,8 @@ GMainContext *mcp_mux_transport_get_context      (McpMuxTransport *self);
 4. *Hand to an =McpClient= or =McpServer=* via =mcp_*_set_transport()=. Standard MCP machinery does the rest.
 5. *Tear down* by flipping connected to =FALSE= or unrefing the transport.
 
+=connect_async= (what =McpClient= and =McpServer= call at start) advances a transport the host has said nothing about yet to =CONNECTED=, so a host may start its MCP layer before the carrier is up. Once the host has said =set_connected(FALSE)=, though, =connect_async= fails with =MCP_ERROR_CONNECTION_CLOSED= and leaves the state alone until the host says =TRUE= again: the host's word about its carrier wins over the MCP layer's optimism. Before 1.0.3 it advanced to =CONNECTED= anyway, and a handshake went out into a carrier that was gone.
+
 *** Threading
 =mcp_mux_transport_dispatch_frame()= is *thread-safe*. Frames pushed in from any thread are trampolined onto the transport's =GMainContext= via =g_main_context_invoke_full=, so the =message-received= signal always fires on the context the host expects. This lets a libsoup WebSocket callback (which runs on the main thread) and a worker thread share the same transport without the host writing its own marshalling.
 

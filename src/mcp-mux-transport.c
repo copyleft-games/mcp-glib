@@ -31,7 +31,14 @@ struct _McpMuxTransport
     GMainContext      *context;          /* dispatch context (ref'd)  */
     McpTransportState  state;
 
-    GMutex             lock;             /* guards send_cb + state    */
+    /* The host said the carrier is down (set_connected (FALSE)) and has
+     * not said it is up again.  The state alone cannot say this: a fresh
+     * transport is DISCONNECTED too, and that one connect_async() must
+     * advance, because a host may start its MCP layer before the carrier
+     * is ready. */
+    gboolean           host_down;
+
+    GMutex             lock;             /* guards send_cb, state and host_down */
     McpMuxSendFunc     send_cb;
     gpointer           send_cb_data;
     GDestroyNotify     send_cb_destroy;
@@ -92,17 +99,22 @@ mux_connect_async (McpTransport        *transport,
 
     g_task_set_source_tag (task, mux_connect_async);
 
-    /* The mux transport has no real connection of its own — the host
+    /* The mux transport has no real connection of its own -- the host
      * is responsible for getting the carrier ready and calling
      * mcp_mux_transport_set_connected().  We only mark ourselves
      * CONNECTED here if the host hasn't already done so, so the
      * McpClient/McpServer handshake can proceed.  If the host
      * explicitly set us DISCONNECTED before this is called, leave
-     * the state alone and fail. */
+     * the state alone and fail: this used to read the state alone,
+     * which cannot tell "the host said the carrier is down" from "the
+     * host has said nothing yet", and so advanced to CONNECTED over the
+     * host's word -- a handshake then went out into a carrier that was
+     * gone and waited for an answer that could not come. */
 
     g_mutex_lock (&self->lock);
     {
         McpTransportState s = self->state;
+        gboolean host_down = self->host_down;
         g_mutex_unlock (&self->lock);
 
         if (s == MCP_TRANSPORT_STATE_CONNECTED)
@@ -117,9 +129,18 @@ mux_connect_async (McpTransport        *transport,
                                      "mux transport in error state");
             return;
         }
-        /* DISCONNECTED / CONNECTING / DISCONNECTING — assume the host
-         * will flip us to CONNECTED imminently.  Optimistically
-         * advance state ourselves so peers don't stall. */
+        if (host_down)
+        {
+            g_task_return_new_error (task, MCP_ERROR,
+                                     MCP_ERROR_CONNECTION_CLOSED,
+                                     "mux transport: the host reports its "
+                                     "carrier disconnected");
+            return;
+        }
+        /* Never told anything by the host, or CONNECTING / DISCONNECTING
+         * after our own disconnect_async() -- assume the host will flip
+         * us to CONNECTED imminently.  Optimistically advance state
+         * ourselves so peers don't stall. */
     }
 
     set_state (self, MCP_TRANSPORT_STATE_CONNECTED);
@@ -358,6 +379,10 @@ mcp_mux_transport_set_connected (McpMuxTransport *self,
                                  gboolean         connected)
 {
     g_return_if_fail (MCP_IS_MUX_TRANSPORT (self));
+
+    g_mutex_lock (&self->lock);
+    self->host_down = !connected;
+    g_mutex_unlock (&self->lock);
 
     set_state (self,
                connected ? MCP_TRANSPORT_STATE_CONNECTED

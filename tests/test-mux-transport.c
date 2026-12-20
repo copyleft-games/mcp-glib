@@ -545,6 +545,44 @@ test_connect_when_already_connected (void)
     test_ctx_free (ctx);
 }
 
+/*
+ * The host said the carrier is down; connect_async() used to read only
+ * the state, which is DISCONNECTED for a fresh transport too, and so
+ * advanced to CONNECTED over the host's word.  It must fail and leave
+ * the state alone -- and the host saying TRUE again must lift that.
+ */
+static void
+test_connect_refused_after_host_disconnect (void)
+{
+    g_autoptr(McpMuxTransport) t = mcp_mux_transport_new (NULL);
+    g_autoptr(GAsyncResult) result = NULL;
+    g_autoptr(GAsyncResult) again = NULL;
+    g_autoptr(GError) error = NULL;
+
+    mcp_mux_transport_set_connected (t, TRUE);
+    mcp_mux_transport_set_connected (t, FALSE);
+
+    result = run_sync (g_main_context_default (), connect_starter, t);
+    g_assert_nonnull (result);
+    g_assert_false (mcp_transport_connect_finish (MCP_TRANSPORT (t),
+                                                   result, &error));
+    g_assert_error (error, MCP_ERROR, MCP_ERROR_CONNECTION_CLOSED);
+    g_assert_cmpint (mcp_transport_get_state (MCP_TRANSPORT (t)), ==,
+                      MCP_TRANSPORT_STATE_DISCONNECTED);
+    g_clear_error (&error);
+
+    /* Our own disconnect_async() is not the host's word: after the host
+     * says the carrier is back, connect works again. */
+    mcp_mux_transport_set_connected (t, TRUE);
+    mcp_transport_disconnect_async (MCP_TRANSPORT (t), NULL, NULL, NULL);
+    again = run_sync (g_main_context_default (), connect_starter, t);
+    g_assert_true (mcp_transport_connect_finish (MCP_TRANSPORT (t),
+                                                  again, &error));
+    g_assert_no_error (error);
+    g_assert_cmpint (mcp_transport_get_state (MCP_TRANSPORT (t)), ==,
+                      MCP_TRANSPORT_STATE_CONNECTED);
+}
+
 static void
 disconnect_starter (gpointer arg, GAsyncReadyCallback cb, gpointer data)
 {
@@ -912,6 +950,8 @@ main (int argc, char **argv)
                      test_connect_advances_state);
     g_test_add_func ("/mcp/mux/state/connect-when-already-connected",
                      test_connect_when_already_connected);
+    g_test_add_func ("/mcp/mux/state/connect-refused-after-host-disconnect",
+                     test_connect_refused_after_host_disconnect);
     g_test_add_func ("/mcp/mux/state/disconnect-advances",
                      test_disconnect_advances_state);
 
