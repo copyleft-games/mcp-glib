@@ -291,6 +291,117 @@ test_client_refcount (void)
     g_object_unref (client);
 }
 
+/*
+ * A task callback that sends another request while
+ * mcp_session_cancel_all_pending_requests() completes the others must not
+ * stop the walk: every task is completed, and the new request waits in
+ * the table to be answered or cancelled later (VENTURE #914).  The old
+ * walk inserted into the table it was iterating, GLib stopped it with a
+ * critical, and remove_all() dropped the rest uncompleted.
+ */
+typedef struct
+{
+    McpSession *session;
+    GMainLoop  *loop;
+    guint       completed;
+    guint       expected;
+    gboolean    resent;
+    gboolean    timed_out;
+} CancelAllData;
+
+static void
+cancel_all_on_done (GObject      *source,
+                    GAsyncResult *result,
+                    gpointer      user_data)
+{
+    CancelAllData *data = user_data;
+    g_autoptr(GError) error = NULL;
+
+    g_assert_false (g_task_propagate_boolean (G_TASK (result), &error));
+    g_assert_error (error, MCP_ERROR, MCP_ERROR_CONNECTION_CLOSED);
+    data->completed++;
+
+    /* the first callback sends a follow-up, as a retry would */
+    if (!data->resent)
+    {
+        g_autoptr(GTask) follow_up = NULL;
+
+        data->resent = TRUE;
+        follow_up = g_task_new (data->session, NULL, cancel_all_on_done, data);
+        mcp_session_add_pending_request (data->session, "follow-up",
+                                         follow_up);
+    }
+
+    if (data->completed == data->expected)
+        g_main_loop_quit (data->loop);
+}
+
+static gboolean
+cancel_all_from_source (gpointer user_data)
+{
+    CancelAllData *data = user_data;
+
+    /* from a source in a later iteration, so callbacks run synchronously */
+    mcp_session_cancel_all_pending_requests (data->session, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean
+cancel_all_watchdog (gpointer user_data)
+{
+    CancelAllData *data = user_data;
+
+    data->timed_out = TRUE;
+    g_main_loop_quit (data->loop);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+test_client_cancel_all_reentrant (void)
+{
+    g_autoptr(McpClient) client = mcp_client_new ("test-client", "1.0.0");
+    g_autoptr(GMainLoop) loop = g_main_loop_new (NULL, FALSE);
+    CancelAllData data = { 0 };
+    guint watchdog;
+    guint i;
+
+    data.session = MCP_SESSION (client);
+    data.loop = loop;
+    data.expected = 3;
+
+    for (i = 0; i < data.expected; i++)
+    {
+        g_autoptr(GTask) task = NULL;
+        g_autofree gchar *id = g_strdup_printf ("%u", i);
+
+        task = g_task_new (client, NULL, cancel_all_on_done, &data);
+        mcp_session_add_pending_request (data.session, id, task);
+    }
+
+    watchdog = g_timeout_add_seconds (10, cancel_all_watchdog, &data);
+    g_timeout_add (1, cancel_all_from_source, &data);
+    g_main_loop_run (loop);
+    g_assert_false (data.timed_out);
+
+    g_assert_cmpuint (data.completed, ==, 3);
+    g_assert_true (data.resent);
+    g_assert_true (mcp_session_has_pending_request (data.session,
+                                                    "follow-up"));
+    g_assert_cmpuint (mcp_session_get_pending_request_count (data.session),
+                      ==, 1);
+
+    /* and the follow-up is cancelled by the next close like any other */
+    data.expected = 4;
+    g_timeout_add (1, cancel_all_from_source, &data);
+    g_main_loop_run (loop);
+    g_assert_false (data.timed_out);
+    g_assert_cmpuint (data.completed, ==, 4);
+    g_assert_cmpuint (mcp_session_get_pending_request_count (data.session),
+                      ==, 0);
+
+    g_source_remove (watchdog);
+}
+
 int
 main (int   argc,
       char *argv[])
@@ -320,6 +431,8 @@ main (int   argc,
     g_test_add_func ("/mcp/client/is-session", test_client_is_session);
     g_test_add_func ("/mcp/client/type-hierarchy", test_client_type_hierarchy);
     g_test_add_func ("/mcp/client/refcount", test_client_refcount);
+    g_test_add_func ("/mcp/client/cancel-all-reentrant",
+                     test_client_cancel_all_reentrant);
 
     return g_test_run ();
 }

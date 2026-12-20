@@ -487,6 +487,7 @@ mcp_session_cancel_all_pending_requests (McpSession *self,
     GHashTableIter iter;
     gpointer key, value;
     g_autoptr(GError) local_error = NULL;
+    g_autoptr(GHashTable) cancelled = NULL;
 
     g_return_if_fail (MCP_IS_SESSION (self));
 
@@ -500,12 +501,25 @@ mcp_session_cancel_all_pending_requests (McpSession *self,
         error = local_error;
     }
 
-    g_hash_table_iter_init (&iter, priv->pending_requests);
+    /*
+     * Detach the table before completing anything.  g_task_return_error()
+     * runs the callback synchronously when called from a source on the
+     * task's context in a later iteration -- which on_state_changed() is
+     * -- and a callback that sends another request inserted into the
+     * table being walked: GLib stopped the walk with a critical, and the
+     * remove_all() after it dropped the remaining tasks and the new one
+     * uncompleted, so their callers waited for ever (VENTURE #914).  A
+     * request sent from a callback now goes into the fresh table and is
+     * answered or cancelled like any other.
+     */
+    cancelled = g_steal_pointer (&priv->pending_requests);
+    priv->pending_requests = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                                     g_free, g_object_unref);
+
+    g_hash_table_iter_init (&iter, cancelled);
     while (g_hash_table_iter_next (&iter, &key, &value))
     {
         GTask *task = G_TASK (value);
         g_task_return_error (task, g_error_copy (error));
     }
-
-    g_hash_table_remove_all (priv->pending_requests);
 }

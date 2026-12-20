@@ -1,7 +1,7 @@
 * MCP Client Guide
 This guide explains how to create MCP clients using mcp-glib.
 
-Outbound operations honor their =GCancellable= even when a peer does not reply: cancellation completes locally on the operation's main context and removes the pending request. Send errors propagate to the original operation instead of leaving it pending. An already transmitted operation may continue at the peer; late replies are ignored. Disconnect, cancellation, a rejected initialize request, and a failed initialize send release all handshake ownership so another connection attempt can proceed. Completion callbacks from an earlier connection attempt cannot finish a newer one.
+Outbound operations honor their =GCancellable= even when a peer does not reply: cancellation completes locally on the operation's main context and removes the pending request. Send errors propagate to the original operation instead of leaving it pending. An already transmitted operation may continue at the peer; late replies are ignored. Disconnect, cancellation, a rejected initialize request, and a failed initialize send release all handshake ownership so another connection attempt can proceed. A disconnect completes every pending request with =MCP_ERROR_CONNECTION_CLOSED=; a completion callback that sends another request (a retry, a follow-up) does not stop that, and the new request is tracked like any other, answered by its reply or cancelled by the next close. Completion callbacks from an earlier connection attempt cannot finish a newer one.
 
 ** Overview
 An MCP client connects to servers to access their capabilities:

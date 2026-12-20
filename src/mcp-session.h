@@ -218,6 +218,10 @@ GTask *mcp_session_take_pending_request (McpSession  *self,
  *
  * Cancels all pending requests with the given error.
  * This is an internal function for subclasses.
+ *
+ * Every request pending when it is called is completed.  A callback that
+ * adds a request while it runs adds it to a fresh table, where it stays
+ * pending until answered or cancelled again.
  */
 void mcp_session_cancel_all_pending_requests (McpSession *self,
                                               GError     *error);
