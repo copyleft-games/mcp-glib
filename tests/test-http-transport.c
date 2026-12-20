@@ -171,6 +171,27 @@ test_http_transport_with_session (void)
     g_assert_true (mcp_http_transport_get_soup_session (transport) == session);
 }
 
+/*
+ * The session a transport makes for itself has libsoup's connection idle
+ * timer off.  libsoup 3.8 disconnects a connection a request has just
+ * taken from the pool when the timer falls due in the same main-loop
+ * iteration, which hangs the request or aborts the process
+ * (VENTURE #839).  libsoup's default is 60 seconds, checked here as the
+ * control, so this fails (60 == 0) on a bare soup_session_new().
+ */
+static void
+test_http_transport_no_idle_timer (void)
+{
+    g_autoptr(SoupSession) bare = soup_session_new ();
+    g_autoptr(McpHttpTransport) transport = NULL;
+
+    g_assert_cmpuint (soup_session_get_idle_timeout (bare), >, 0);
+
+    transport = mcp_http_transport_new ("http://localhost:8080/mcp");
+    g_assert_cmpuint (soup_session_get_idle_timeout (
+        mcp_http_transport_get_soup_session (transport)), ==, 0);
+}
+
 /* Test properties via GObject */
 static void
 test_http_transport_properties (void)
@@ -226,6 +247,7 @@ main (int   argc,
     g_test_init (&argc, &argv, NULL);
 
     g_test_add_func ("/transport/http/new", test_http_transport_new);
+    g_test_add_func ("/transport/http/no-idle-timer", test_http_transport_no_idle_timer);
     g_test_add_func ("/transport/http/base-url", test_http_transport_base_url);
     g_test_add_func ("/transport/http/auth-token", test_http_transport_auth_token);
     g_test_add_func ("/transport/http/session-id", test_http_transport_session_id);

@@ -237,9 +237,20 @@ or WebSocket handshake). The flag is set before the message is returned,
 so it cannot lose to a header added first. Turn a refused 3xx into an
 error with `mcp_redirect_check()`.
 
+Make every `SoupSession` mcp-glib owns with `mcp_http_session_new()` from
+the same header, which switches libsoup's connection idle timer off.
+libsoup 3.8's `idle_timeout()` disconnects a connection a request has just
+taken from the pool when both fall in one main-loop iteration: the request
+hangs for ever, or the process aborts in
+`soup_message_io_get_response_istream()` (VENTURE #839; clawtilla #396,
+ai-glib #765). Never re-arm it.
+
 `tests/check-http-constructors.sh` runs first in `make test` (also `make
-check-http-constructors`): it fails on a bare `soup_message_new*()` in
-`src/`, `tools/` or `examples/` outside `mcp-redirect-util.h`, after
+check-http-constructors`): it fails on a bare `soup_message_new*()`,
+`soup_session_new*()`, `g_object_new(SOUP_TYPE_SESSION, ...)`,
+`soup_session_set_idle_timeout()` or an `"idle-timeout"` property in
+`src/`, `tools/` or `examples/` outside `mcp-redirect-util.h`, and when
+that header stops setting the timer to 0, after
 blanking comments and string literals, and its `--self-test` proves it
 still catches probes. `tests/` is not scanned (loopback servers).
 

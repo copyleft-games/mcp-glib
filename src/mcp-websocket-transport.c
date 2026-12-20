@@ -836,7 +836,7 @@ mcp_websocket_transport_new (const gchar *uri)
 
     self = g_object_new (MCP_TYPE_WEBSOCKET_TRANSPORT, NULL);
     self->uri = g_strdup (uri);
-    self->session = soup_session_new ();
+    self->session = mcp_http_session_new ();
     self->owns_session = TRUE;
 
     return self;

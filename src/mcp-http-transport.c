@@ -1602,7 +1602,7 @@ mcp_http_transport_new (const gchar *base_url)
 
     self = g_object_new (MCP_TYPE_HTTP_TRANSPORT, NULL);
     self->base_url = g_strdup (base_url);
-    self->session = soup_session_new ();
+    self->session = mcp_http_session_new ();
     self->owns_session = TRUE;
 
     return self;

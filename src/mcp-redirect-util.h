@@ -88,6 +88,43 @@ mcp_redirect_message_new (const gchar       *method,
 }
 
 /*
+ * mcp_http_session_new:
+ *
+ * Every SoupSession mcp-glib makes for itself, with libsoup's connection
+ * idle timer switched off.
+ *
+ * libsoup 3.8's idle_timeout() (soup-connection.c) disconnects a pooled
+ * connection without checking its state, and taking a connection from
+ * the pool disarms the timer with g_source_set_ready_time(-1) -- which
+ * does nothing to a source the main loop has already collected as ready
+ * in that iteration.  A request that picks a connection up in the
+ * iteration its 60-second timer falls due loses it: it hangs for ever,
+ * or, with its headers already read, the process aborts in
+ * soup_message_io_get_response_istream() (VENTURE #839, the defect
+ * clawtilla tracked as #396 and ai-glib as #765).  A long-lived transport
+ * that polls lands there routinely.  An idle connection is then kept
+ * until the server closes it, which the next request notices and
+ * retries on a fresh one.
+ *
+ * tests/check-http-constructors.sh refuses any other constructor, and
+ * any re-arming of the timer, outside this header.  A session a caller
+ * hands to a _new_with_session() constructor is the caller's own.
+ *
+ * Returns: (transfer full): a new #SoupSession
+ */
+static inline SoupSession *
+mcp_http_session_new (void)
+{
+    SoupSession *session;
+
+    /* The one place in mcp-glib a bare session constructor is allowed. */
+    session = soup_session_new ();
+    soup_session_set_idle_timeout (session, 0);
+
+    return session;
+}
+
+/*
  * mcp_redirect_status_is_followable:
  * @status: an HTTP status code
  *

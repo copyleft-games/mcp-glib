@@ -205,6 +205,27 @@ test_websocket_transport_with_session (void)
     g_assert_true (mcp_websocket_transport_get_soup_session (transport) == session);
 }
 
+/*
+ * The session a transport makes for itself has libsoup's connection idle
+ * timer off.  libsoup 3.8 disconnects a connection a request has just
+ * taken from the pool when the timer falls due in the same main-loop
+ * iteration, which hangs the request or aborts the process
+ * (VENTURE #839).  libsoup's default is 60 seconds, checked here as the
+ * control, so this fails (60 == 0) on a bare soup_session_new().
+ */
+static void
+test_websocket_transport_no_idle_timer (void)
+{
+    g_autoptr(SoupSession) bare = soup_session_new ();
+    g_autoptr(McpWebSocketTransport) transport = NULL;
+
+    g_assert_cmpuint (soup_session_get_idle_timeout (bare), >, 0);
+
+    transport = mcp_websocket_transport_new ("ws://localhost:8080/mcp");
+    g_assert_cmpuint (soup_session_get_idle_timeout (
+        mcp_websocket_transport_get_soup_session (transport)), ==, 0);
+}
+
 /* Test properties via GObject */
 static void
 test_websocket_transport_properties (void)
@@ -272,6 +293,7 @@ main (int   argc,
     g_test_init (&argc, &argv, NULL);
 
     g_test_add_func ("/transport/websocket/new", test_websocket_transport_new);
+    g_test_add_func ("/transport/websocket/no-idle-timer", test_websocket_transport_no_idle_timer);
     g_test_add_func ("/transport/websocket/new-wss", test_websocket_transport_new_wss);
     g_test_add_func ("/transport/websocket/uri", test_websocket_transport_uri);
     g_test_add_func ("/transport/websocket/auth-token", test_websocket_transport_auth_token);

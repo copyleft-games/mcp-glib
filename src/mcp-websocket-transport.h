@@ -34,6 +34,11 @@ G_DECLARE_FINAL_TYPE (McpWebSocketTransport, mcp_websocket_transport, MCP, WEBSO
  *
  * Creates a new WebSocket transport for connecting to an MCP server.
  *
+ * The transport makes its own #SoupSession, with libsoup's connection
+ * idle timer switched off: libsoup 3.8 can disconnect a pooled connection
+ * a request has just taken when that timer falls due, which hangs the
+ * request or aborts the process.
+ *
  * Returns: (transfer full): a new #McpWebSocketTransport
  */
 McpWebSocketTransport *mcp_websocket_transport_new (const gchar *uri);
