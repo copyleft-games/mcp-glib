@@ -191,7 +191,8 @@ mcp_http_transport_set_max_reconnect_delay (transport, 30000);  /* ms */
 | =auth-token=          | gchar* | Authorization token                          |
 | =message-endpoint=    | gchar* | Path for POST messages (default: =/message=) |
 | =sse-endpoint=        | gchar* | Path for SSE events (default: =/sse=)        |
-| =timeout=             | guint  | Request timeout in seconds                   |
+| =timeout=             | guint  | Stored only: nothing reads it yet (see below) |
+| =max-message-bytes=   | guint64 | Cap on one SSE line, one SSE event or one JSON answer (default 16 MiB; 0 = none) |
 | =reconnect-delay=     | guint  | Initial reconnect delay in ms                |
 | =max-reconnect-delay= | guint  | Maximum reconnect delay in ms                |
 
@@ -199,6 +200,10 @@ mcp_http_transport_set_max_reconnect_delay (transport, 30000);  /* ms */
 1. *Client→Server*: Messages sent via HTTP POST to ={base-url}{message-endpoint}=
 2. *Server→Client*: Messages received via SSE connection to ={base-url}{sse-endpoint}=
 3. *Session Management*: Session ID returned in initialize response is used for subsequent requests
+4. *Answers to a POST*: the POST's =Accept= is =application/json, text/event-stream=, and both are read. A JSON body is read up to =max-message-bytes= and delivered as one message before the send completes; a body that does not parse, or is over the cap, fails the send (=MCP_ERROR_PARSE_ERROR=, =MCP_ERROR_INVALID_REQUEST=) so the request it answers fails rather than waits. An event stream (Streamable HTTP) completes the send as soon as the headers say 2xx, and every =message= event it carries is delivered like the GET stream's, for as long as the server keeps it open. Before 1.0.3 an event-stream answer was dropped and the request waited for ever.
+5. *Disconnect* abandons every POST still waiting: each send fails with =MCP_ERROR_CONNECTION_CLOSED=, and the event streams answering earlier POSTs are closed, so nothing arrives as a message after a disconnect. A send's own =GCancellable= still ends it with =G_IO_ERROR_CANCELLED=. =McpClient= and =McpServer= retire a request locally when the request's cancellable is cancelled, whatever the transport is doing.
+
+=timeout= is stored and reported but has never been applied to anything, and is not in 1.0.3: a 30-second default applied to a POST whose answer is a long tool result would fail work that succeeds today. Bound a request with its =GCancellable=.
 
 *** Server-Side Considerations
 When implementing an HTTP-based MCP server (not using mcp-glib's server):
@@ -232,8 +237,17 @@ A request that carries a credential -- the =auth-token=, or the =Mcp-Session-Id=
   URL, not JSON
 - A frame that does not parse is reported on =McpTransport::error=, not
   logged: the text comes from the peer
-- Each transport accumulates its own event.  Two clients in one process
-  do not share a buffer
+- Each stream accumulates its own event.  Two clients in one process
+  do not share a buffer, and neither do the GET stream and a POST's
+- A line, or an event's data lines together, longer than
+  =max-message-bytes= is refused: =MCP_ERROR_INVALID_REQUEST= on
+  =McpTransport::error=, and on the GET stream the transport goes to
+  =MCP_TRANSPORT_STATE_ERROR= without reconnecting (the server would send
+  the same event again).  The bytes are dropped, not held: the stream is
+  read in fixed chunks, where a line reader grows its buffer until it
+  finds a newline
+- Only the GET stream's =id:= is kept for =Last-Event-ID=, and only its
+  =retry:= changes the reconnect delay
 
 --------------
 

@@ -213,7 +213,7 @@ make test
 | `test-server-wire` | Server replies that are actually serialised, and inbound members of the wrong JSON type |
 | `test-client-handshake` | The connect task on a failing handshake |
 | `test-stdio-transport` | Framing, the line cap, and teardown with I/O in flight |
-| `test-http-sse` | HTTP/WebSocket: SSE streaming, per-instance event state, overlapping POSTs, host binding |
+| `test-http-sse` | HTTP/WebSocket: SSE streaming, per-instance event state, overlapping POSTs, event-stream answers to a POST, the size cap on SSE lines, events and JSON answers, POSTs abandoned by a disconnect, host binding |
 | `test-backoff` | Reconnect backoff arithmetic |
 | `test-redirects` | A credentialed request never follows a redirect: the decision, the constructor's policy, then each transport against two loopback servers |
 | `test-deferred-tools` | Deferred tools over a real socket pair: answers later, progress, errors, cancellation, disconnect |

@@ -42,20 +42,24 @@ struct _McpHttpTransport
     SoupSession *session;
     gboolean owns_session;
 
+    /* Cap on one line, one SSE event or one JSON answer, in bytes */
+    gsize max_message_bytes;
+
     /* SSE connection */
     SoupMessage *sse_message;
-    GInputStream *sse_stream;
-    GDataInputStream *sse_data_stream;
     GCancellable *sse_cancellable;
-    gboolean sse_reading;
 
-    /* The event being assembled, one line at a time.  These were three
-     * function-level `static GString *` in read_sse_line_cb(), which is
-     * process-global: two transports reading on the same main loop
-     * interleave their lines and hand each other's payloads over. */
-    GString *sse_event_type;
-    GString *sse_event_data;
-    GString *sse_event_id;
+    /* The GET stream being read.  Its event state is its own (and so is
+     * each POST stream's): that state was once three function-level
+     * `static GString *` in the line callback, which is process-global,
+     * so two transports reading on the same main loop interleaved their
+     * lines and handed each other's payloads over. */
+    struct _SseStream *sse;
+
+    /* POSTs in flight (SendMessageData, not owned) and the SSE answers
+     * still streaming in from POSTs already delivered (owned). */
+    GPtrArray *posts;
+    GPtrArray *post_streams;
 
     /* State */
     McpTransportState state;
@@ -81,6 +85,7 @@ enum
     PROP_POST_ENDPOINT,
     PROP_RECONNECT_ENABLED,
     PROP_RECONNECT_DELAY,
+    PROP_MAX_MESSAGE_BYTES,
     N_PROPERTIES
 };
 
@@ -90,6 +95,7 @@ static GParamSpec *properties[N_PROPERTIES];
 static void start_sse_connection (McpHttpTransport *self);
 static void stop_sse_connection (McpHttpTransport *self);
 static void schedule_reconnect (McpHttpTransport *self);
+static void cancel_posts (McpHttpTransport *self);
 
 static void
 set_state (McpHttpTransport  *self,
@@ -276,136 +282,380 @@ process_sse_event (McpHttpTransport *self,
     mcp_transport_emit_message_received (MCP_TRANSPORT (self), root);
 }
 
-static void
-read_sse_line_cb (GObject      *source,
-                  GAsyncResult *result,
-                  gpointer      user_data);
+/*
+ * One text/event-stream being read: the GET stream, or the answer to a
+ * POST that a Streamable HTTP server chose to send as SSE.
+ *
+ * It used to be a GDataInputStream read a line at a time, which grows
+ * its buffer until it finds a newline -- so a server that never sent one
+ * was handed all the memory it asked for -- and the event's data lines
+ * were joined into a GString with no bound either.  This reads fixed
+ * chunks and refuses a line or an event past max_message_bytes.
+ *
+ * The stream is not a reference on the transport: the transport detaches
+ * it (sse_stream_detach()) on disconnect and dispose, and a read in
+ * flight then finds transport NULL and only drops its own reference.
+ * The old reader was handed a bare self and read self's buffers before
+ * looking at the error, after dispose had freed them.
+ */
 
-static void
-continue_sse_reading (McpHttpTransport *self)
+#define SSE_READ_CHUNK (8192)
+
+typedef struct _SseStream
 {
-    if (self->sse_data_stream == NULL || !self->sse_reading)
-    {
-        return;
-    }
+    gint              refs;
+    McpHttpTransport *transport;    /* not a reference; NULL once detached */
+    GInputStream     *stream;
+    GCancellable     *cancellable;
+    gboolean          main_stream;  /* the GET stream, whose end moves the state */
+    gboolean          skip_lf;      /* the last chunk ended in CR: a LF next is its pair */
+    GString          *line;
+    GString          *event_type;
+    GString          *event_data;
+    GString          *event_id;
+    guint8            buffer[SSE_READ_CHUNK];
+} SseStream;
 
-    g_data_input_stream_read_line_async (self->sse_data_stream,
-                                          G_PRIORITY_DEFAULT,
-                                          self->sse_cancellable,
-                                          read_sse_line_cb,
-                                          self);
+static SseStream *
+sse_stream_new (McpHttpTransport *transport,
+                GInputStream     *stream,
+                gboolean          main_stream)
+{
+    SseStream *sse = g_new0 (SseStream, 1);
+
+    sse->refs = 1;
+    sse->transport = transport;
+    sse->stream = g_object_ref (stream);
+    sse->cancellable = g_cancellable_new ();
+    sse->main_stream = main_stream;
+    sse->line = g_string_new (NULL);
+    sse->event_type = g_string_new (NULL);
+    sse->event_data = g_string_new (NULL);
+    sse->event_id = g_string_new (NULL);
+
+    return sse;
+}
+
+static SseStream *
+sse_stream_ref (SseStream *sse)
+{
+    sse->refs++;
+    return sse;
 }
 
 static void
-read_sse_line_cb (GObject      *source,
-                  GAsyncResult *result,
-                  gpointer      user_data)
+sse_stream_unref (SseStream *sse)
 {
-    McpHttpTransport *self = MCP_HTTP_TRANSPORT (user_data);
-    g_autoptr(GError) error = NULL;
-    g_autofree gchar *line = NULL;
-    GString *event_type = self->sse_event_type;
-    GString *event_data = self->sse_event_data;
-    GString *event_id = self->sse_event_id;
-    gsize length;
-
-    line = g_data_input_stream_read_line_finish (G_DATA_INPUT_STREAM (source),
-                                                  result, &length, &error);
-
-    if (line == NULL)
+    if (--sse->refs > 0)
     {
-        if (error != NULL)
-        {
-            if (!g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-            {
-                g_warning ("SSE read error: %s", error->message);
-                mcp_transport_emit_error (MCP_TRANSPORT (self), error);
-
-                if (self->reconnect_enabled && self->state == MCP_TRANSPORT_STATE_CONNECTED)
-                {
-                    schedule_reconnect (self);
-                }
-                else
-                {
-                    set_state (self, MCP_TRANSPORT_STATE_ERROR);
-                }
-            }
-        }
-        else
-        {
-            /* EOF - connection closed */
-            if (self->reconnect_enabled && self->state == MCP_TRANSPORT_STATE_CONNECTED)
-            {
-                schedule_reconnect (self);
-            }
-            else
-            {
-                set_state (self, MCP_TRANSPORT_STATE_DISCONNECTED);
-            }
-        }
-
-        self->sse_reading = FALSE;
         return;
     }
 
-    /* Parse SSE line */
-    if (length == 0)
+    g_object_unref (sse->stream);
+    g_object_unref (sse->cancellable);
+    g_string_free (sse->line, TRUE);
+    g_string_free (sse->event_type, TRUE);
+    g_string_free (sse->event_data, TRUE);
+    g_string_free (sse->event_id, TRUE);
+    g_free (sse);
+}
+
+/* The transport lets go of a stream: whatever it reads from now on is
+ * nobody's.  A GDestroyNotify, so the POST streams' array can own them. */
+static void
+sse_stream_detach (gpointer data)
+{
+    SseStream *sse = data;
+
+    sse->transport = NULL;
+    g_cancellable_cancel (sse->cancellable);
+    sse_stream_unref (sse);
+}
+
+static GError *
+sse_too_large (McpHttpTransport *self)
+{
+    return g_error_new (MCP_ERROR, MCP_ERROR_INVALID_REQUEST,
+                        "SSE event exceeds the %" G_GSIZE_FORMAT
+                        "-byte message limit",
+                        self->max_message_bytes);
+}
+
+/*
+ * sse_stream_end:
+ * @error: (nullable): why it ended; %NULL at end of stream
+ * @refused: the stream broke the size limit
+ *
+ * A POST's stream just goes.  The GET stream's end is the transport's:
+ * a size refusal stops it for good -- reconnecting would be sent the same
+ * event again -- and anything else reconnects as it always has.
+ */
+static void
+sse_stream_end (SseStream *sse,
+                GError    *error,
+                gboolean   refused)
+{
+    McpHttpTransport *self = sse->transport;
+    gboolean cancelled;
+
+    cancelled = error != NULL &&
+                g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+
+    if (error != NULL && !cancelled)
+    {
+        mcp_transport_emit_error (MCP_TRANSPORT (self), error);
+    }
+
+    /* An error handler may have disconnected, which detached us. */
+    if (sse->transport == NULL)
+    {
+        return;
+    }
+
+    if (!sse->main_stream)
+    {
+        g_ptr_array_remove (self->post_streams, sse);
+        return;
+    }
+
+    if (cancelled)
+    {
+        return;
+    }
+
+    if (refused)
+    {
+        stop_sse_connection (self);
+        set_state (self, MCP_TRANSPORT_STATE_ERROR);
+        return;
+    }
+
+    if (self->reconnect_enabled && self->state == MCP_TRANSPORT_STATE_CONNECTED)
+    {
+        schedule_reconnect (self);
+        return;
+    }
+
+    stop_sse_connection (self);
+    set_state (self, error != NULL ? MCP_TRANSPORT_STATE_ERROR
+                                   : MCP_TRANSPORT_STATE_DISCONNECTED);
+}
+
+/*
+ * sse_stream_line:
+ *
+ * One whole line, in sse->line.
+ *
+ * Returns: %TRUE to keep reading
+ */
+static gboolean
+sse_stream_line (SseStream *sse)
+{
+    McpHttpTransport *self = sse->transport;
+    GString *line = sse->line;
+    gboolean keep = TRUE;
+
+    if (line->len == 0)
     {
         /* Empty line = dispatch event */
-        if (event_data->len > 0)
+        if (sse->event_data->len > 0)
         {
             /* Remove trailing newline from data if present */
-            if (event_data->len > 0 && event_data->str[event_data->len - 1] == '\n')
+            if (sse->event_data->str[sse->event_data->len - 1] == '\n')
             {
-                g_string_truncate (event_data, event_data->len - 1);
+                g_string_truncate (sse->event_data, sse->event_data->len - 1);
             }
 
+            /* Only the GET stream is resumed with Last-Event-ID, so only
+             * its ids are remembered. */
             process_sse_event (self,
-                               event_type->len > 0 ? event_type->str : "message",
-                               event_data->str,
-                               event_id->len > 0 ? event_id->str : NULL);
+                               sse->event_type->len > 0 ? sse->event_type->str : "message",
+                               sse->event_data->str,
+                               sse->main_stream && sse->event_id->len > 0
+                               ? sse->event_id->str : NULL);
         }
 
         /* Reset for next event */
-        g_string_truncate (event_type, 0);
-        g_string_truncate (event_data, 0);
-        g_string_truncate (event_id, 0);
+        g_string_truncate (sse->event_type, 0);
+        g_string_truncate (sse->event_data, 0);
+        g_string_truncate (sse->event_id, 0);
+
+        /* A message-received handler may have disconnected. */
+        keep = sse->transport != NULL;
     }
-    else if (line[0] == ':')
+    else if (line->str[0] == ':')
     {
         /* Comment - ignore */
     }
-    else if (g_str_has_prefix (line, "event:"))
+    else if (g_str_has_prefix (line->str, "event:"))
     {
-        const gchar *value = line + 6;
+        const gchar *value = line->str + 6;
         while (*value == ' ') value++;
-        g_string_assign (event_type, value);
+        g_string_assign (sse->event_type, value);
     }
-    else if (g_str_has_prefix (line, "data:"))
+    else if (g_str_has_prefix (line->str, "data:"))
     {
-        const gchar *value = line + 5;
+        const gchar *value = line->str + 5;
+        gsize value_len;
+
         while (*value == ' ') value++;
-        if (event_data->len > 0)
+        value_len = line->len - (gsize) (value - line->str);
+
+        /* Each line is under the limit; a run of them with no blank line
+         * between is one event, and is held whole until it ends. */
+        if (self->max_message_bytes > 0 &&
+            sse->event_data->len + value_len + 1 > self->max_message_bytes)
         {
-            g_string_append_c (event_data, '\n');
+            g_autoptr(GError) error = sse_too_large (self);
+
+            g_string_truncate (line, 0);
+            g_string_truncate (sse->event_data, 0);
+            sse_stream_end (sse, error, TRUE);
+            return FALSE;
         }
-        g_string_append (event_data, value);
+
+        if (sse->event_data->len > 0)
+        {
+            g_string_append_c (sse->event_data, '\n');
+        }
+        g_string_append_len (sse->event_data, value, (gssize) value_len);
     }
-    else if (g_str_has_prefix (line, "id:"))
+    else if (g_str_has_prefix (line->str, "id:"))
     {
-        const gchar *value = line + 3;
+        const gchar *value = line->str + 3;
         while (*value == ' ') value++;
-        g_string_assign (event_id, value);
+        g_string_assign (sse->event_id, value);
     }
-    else if (g_str_has_prefix (line, "retry:"))
+    else if (sse->main_stream && g_str_has_prefix (line->str, "retry:"))
     {
-        const gchar *value = line + 6;
+        const gchar *value = line->str + 6;
         while (*value == ' ') value++;
         self->reconnect_delay_ms = (guint) g_ascii_strtoull (value, NULL, 10);
     }
 
-    /* Continue reading */
-    continue_sse_reading (self);
+    g_string_truncate (line, 0);
+    return keep;
+}
+
+/*
+ * sse_stream_feed:
+ * @length: bytes just read into sse->buffer
+ *
+ * SSE ends a line with CRLF, LF or CR, and the blank separator line is
+ * how an event ends -- a CRLF server's separator read as "\r" would
+ * never dispatch anything.  A CR at the end of one chunk and its LF at
+ * the start of the next are one terminator, hence skip_lf.
+ *
+ * Returns: %TRUE to keep reading
+ */
+static gboolean
+sse_stream_feed (SseStream *sse,
+                 gsize      length)
+{
+    const gchar *p = (const gchar *) sse->buffer;
+    const gchar *end = p + length;
+
+    while (p < end)
+    {
+        const gchar *q;
+        gsize max = sse->transport->max_message_bytes;
+
+        if (sse->skip_lf)
+        {
+            sse->skip_lf = FALSE;
+            if (*p == '\n')
+            {
+                p++;
+                continue;
+            }
+        }
+
+        for (q = p; q < end && *q != '\r' && *q != '\n'; q++)
+            ;
+
+        /* The bound is on what is held while looking for the end of the
+         * line, so it is checked before the bytes are kept. */
+        if (max > 0 && sse->line->len + (gsize) (q - p) > max)
+        {
+            g_autoptr(GError) error = sse_too_large (sse->transport);
+
+            g_string_truncate (sse->line, 0);
+            sse_stream_end (sse, error, TRUE);
+            return FALSE;
+        }
+
+        g_string_append_len (sse->line, p, (gssize) (q - p));
+
+        if (q == end)
+        {
+            break;
+        }
+
+        sse->skip_lf = (*q == '\r');
+        p = q + 1;
+
+        if (!sse_stream_line (sse))
+        {
+            return FALSE;
+        }
+    }
+
+    return TRUE;
+}
+
+static void sse_stream_read_cb (GObject      *source,
+                                GAsyncResult *result,
+                                gpointer      user_data);
+
+static void
+sse_stream_read (SseStream *sse)
+{
+    g_input_stream_read_async (sse->stream,
+                               sse->buffer,
+                               sizeof sse->buffer,
+                               G_PRIORITY_DEFAULT,
+                               sse->cancellable,
+                               sse_stream_read_cb,
+                               sse_stream_ref (sse));
+}
+
+static void
+sse_stream_read_cb (GObject      *source,
+                    GAsyncResult *result,
+                    gpointer      user_data)
+{
+    SseStream *sse = user_data;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(McpHttpTransport) self = NULL;
+    gssize n;
+
+    n = g_input_stream_read_finish (G_INPUT_STREAM (source), result, &error);
+
+    /* Detached: nobody wants what it read. */
+    if (sse->transport == NULL)
+    {
+        sse_stream_unref (sse);
+        return;
+    }
+
+    /* A handler run from here may drop the last reference to the
+     * transport; it must outlive this callback. */
+    self = g_object_ref (sse->transport);
+
+    if (n < 0)
+    {
+        sse_stream_end (sse, error, FALSE);
+    }
+    else if (n == 0)
+    {
+        sse_stream_end (sse, NULL, FALSE);
+    }
+    else if (sse_stream_feed (sse, (gsize) n))
+    {
+        sse_stream_read (sse);
+    }
+
+    sse_stream_unref (sse);
 }
 
 static void
@@ -418,6 +668,7 @@ sse_send_cb (GObject      *source,
     g_autoptr(GInputStream) stream = NULL;
     SoupMessageHeaders *response_headers;
     const gchar *session_id;
+    SseStream *sse;
     guint status;
 
     stream = soup_session_send_finish (SOUP_SESSION (source), result, &error);
@@ -493,23 +744,19 @@ sse_send_cb (GObject      *source,
     }
 
     /* Store stream for reading */
-    self->sse_stream = g_object_ref (stream);
-    self->sse_data_stream = g_data_input_stream_new (stream);
-
-    /* SSE terminates a line with CRLF, LF or CR, and the blank separator
-     * line is how an event ends.  Left at the GDataInputStream default of
-     * LF, a CRLF server's separator arrives as "\r" -- length 1, not 0 --
-     * so the dispatch branch is never taken, no event ever fires, and the
-     * accumulated data grows for the life of the connection. */
-    g_data_input_stream_set_newline_type (self->sse_data_stream,
-                                          G_DATA_STREAM_NEWLINE_TYPE_ANY);
-
-    self->sse_reading = TRUE;
+    sse = sse_stream_new (self, stream, TRUE);
+    self->sse = sse;
+    sse_stream_ref (sse);
 
     set_state (self, MCP_TRANSPORT_STATE_CONNECTED);
 
-    /* Start reading SSE events */
-    continue_sse_reading (self);
+    /* Start reading SSE events, unless a state-changed handler has
+     * already disconnected. */
+    if (sse->transport != NULL)
+    {
+        sse_stream_read (sse);
+    }
+    sse_stream_unref (sse);
 }
 
 static void
@@ -561,12 +808,12 @@ start_sse_connection (McpHttpTransport *self)
 static void
 stop_sse_connection (McpHttpTransport *self)
 {
-    self->sse_reading = FALSE;
-
-    /* Half an event is not the first half of the next connection's. */
-    g_string_truncate (self->sse_event_type, 0);
-    g_string_truncate (self->sse_event_data, 0);
-    g_string_truncate (self->sse_event_id, 0);
+    /* Half an event is not the first half of the next connection's:
+     * the stream, and its event state, go with it. */
+    if (self->sse != NULL)
+    {
+        sse_stream_detach (g_steal_pointer (&self->sse));
+    }
 
     if (self->sse_cancellable != NULL)
     {
@@ -574,8 +821,6 @@ stop_sse_connection (McpHttpTransport *self)
         g_clear_object (&self->sse_cancellable);
     }
 
-    g_clear_object (&self->sse_data_stream);
-    g_clear_object (&self->sse_stream);
     g_clear_object (&self->sse_message);
 
     if (self->reconnect_timeout_id > 0)
@@ -681,6 +926,7 @@ mcp_http_transport_disconnect_async (McpTransport        *transport,
     set_state (self, MCP_TRANSPORT_STATE_DISCONNECTING);
 
     stop_sse_connection (self);
+    cancel_posts (self);
 
     /* Clear session state */
     g_clear_pointer (&self->session_id, g_free);
@@ -707,23 +953,200 @@ mcp_http_transport_disconnect_finish (McpTransport  *transport,
  * both callbacks then read the second message's status and body, and the
  * first was unreffed while libsoup still held it.  For a room listing
  * two requests overlap immediately.
+ *
+ * Each POST has a cancellable of its own, cancelled by the caller's (if
+ * any) and by a disconnect: before, a disconnect left every POST waiting
+ * on a server that might never answer, and its reply could still arrive
+ * as a message on a transport that had been told to stop.
  */
 typedef struct
 {
     McpHttpTransport *transport;
     GTask *task;
-    JsonNode *message;
     SoupMessage *soup_message;
     gboolean credentialed;   /* carries a token or a session id */
+    GCancellable *cancellable;
+    GCancellable *caller;
+    gulong caller_handler;
+    gboolean closed;         /* the transport disconnected under it */
+    GInputStream *body_stream;
+    GByteArray *body;
+    guint8 chunk[SSE_READ_CHUNK];
 } SendMessageData;
 
 static void
 send_message_data_free (SendMessageData *data)
 {
-    g_object_unref (data->transport);
-    json_node_unref (data->message);
+    /* Not from inside the caller's ::cancelled handler, which only
+     * cancels our own cancellable, so this cannot deadlock. */
+    if (data->caller_handler != 0)
+    {
+        g_cancellable_disconnect (data->caller, data->caller_handler);
+    }
+    g_clear_object (&data->caller);
+    g_clear_object (&data->cancellable);
+    g_clear_object (&data->body_stream);
+    g_clear_pointer (&data->body, g_byte_array_unref);
     g_clear_object (&data->soup_message);
-    g_slice_free (SendMessageData, data);
+    g_object_unref (data->transport);
+    g_free (data);
+}
+
+static void
+on_caller_cancelled (GCancellable *cancellable,
+                     gpointer      user_data)
+{
+    (void) cancellable;
+
+    g_cancellable_cancel (G_CANCELLABLE (user_data));
+}
+
+/*
+ * post_finish:
+ * @error: (transfer full) (nullable): why it failed
+ *
+ * Answers the POST's task, exactly once, and frees it.  A cancellation
+ * the transport caused says so: the caller did not ask for it.
+ */
+static void
+post_finish (SendMessageData *data,
+             GError          *error)
+{
+    g_ptr_array_remove (data->transport->posts, data);
+
+    if (error != NULL &&
+        data->closed &&
+        g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    {
+        g_clear_error (&error);
+        error = g_error_new (MCP_ERROR, MCP_ERROR_CONNECTION_CLOSED,
+                             "HTTP POST abandoned: the transport was "
+                             "disconnected before it was answered");
+    }
+
+    if (error != NULL)
+    {
+        g_task_return_error (data->task, error);
+    }
+    else
+    {
+        g_task_return_boolean (data->task, TRUE);
+    }
+
+    g_object_unref (data->task);
+    send_message_data_free (data);
+}
+
+/*
+ * cancel_posts:
+ *
+ * Every POST still waiting is told the transport has gone.  The
+ * cancellables are collected before any is cancelled, because a
+ * cancellation may complete its POST -- and free it -- at once.
+ */
+static void
+cancel_posts (McpHttpTransport *self)
+{
+    g_autoptr(GPtrArray) pending = NULL;
+    guint i;
+
+    pending = g_ptr_array_new_with_free_func (g_object_unref);
+    for (i = 0; i < self->posts->len; i++)
+    {
+        SendMessageData *data = g_ptr_array_index (self->posts, i);
+
+        data->closed = TRUE;
+        g_ptr_array_add (pending, g_object_ref (data->cancellable));
+    }
+
+    for (i = 0; i < pending->len; i++)
+    {
+        g_cancellable_cancel (g_ptr_array_index (pending, i));
+    }
+
+    /* And every answer still streaming in as SSE. */
+    g_ptr_array_set_size (self->post_streams, 0);
+}
+
+static void post_body_read (SendMessageData *data);
+
+static void
+post_body_cb (GObject      *source,
+              GAsyncResult *result,
+              gpointer      user_data)
+{
+    SendMessageData *data = user_data;
+    McpHttpTransport *self = data->transport;
+    g_autoptr(GError) error = NULL;
+    g_autoptr(JsonParser) parser = NULL;
+    gssize n;
+
+    n = g_input_stream_read_finish (G_INPUT_STREAM (source), result, &error);
+
+    if (n < 0)
+    {
+        post_finish (data, g_steal_pointer (&error));
+        return;
+    }
+
+    if (n > 0)
+    {
+        /* soup_session_send_and_read_async() held whatever the server
+         * sent, however much; this holds up to the limit and refuses. */
+        if (self->max_message_bytes > 0 &&
+            data->body->len + (gsize) n > self->max_message_bytes)
+        {
+            post_finish (data,
+                         g_error_new (MCP_ERROR, MCP_ERROR_INVALID_REQUEST,
+                                      "HTTP POST answer exceeds the %"
+                                      G_GSIZE_FORMAT "-byte message limit",
+                                      self->max_message_bytes));
+            return;
+        }
+
+        g_byte_array_append (data->body, data->chunk, (guint) n);
+        post_body_read (data);
+        return;
+    }
+
+    if (data->body->len > 0)
+    {
+        /* An answer that does not parse used to be dropped in silence
+         * and the POST reported delivered, so the request it answered
+         * waited for ever.  Failing the send fails the request. */
+        parser = json_parser_new ();
+        if (!json_parser_load_from_data (parser,
+                                         (const gchar *) data->body->data,
+                                         (gssize) data->body->len,
+                                         &error))
+        {
+            post_finish (data,
+                         g_error_new (MCP_ERROR, MCP_ERROR_PARSE_ERROR,
+                                      "HTTP POST answer is not JSON: %s",
+                                      error->message));
+            return;
+        }
+
+        if (json_parser_get_root (parser) != NULL)
+        {
+            mcp_transport_emit_message_received (MCP_TRANSPORT (self),
+                                                 json_parser_get_root (parser));
+        }
+    }
+
+    post_finish (data, NULL);
+}
+
+static void
+post_body_read (SendMessageData *data)
+{
+    g_input_stream_read_async (data->body_stream,
+                               data->chunk,
+                               sizeof data->chunk,
+                               G_PRIORITY_DEFAULT,
+                               data->cancellable,
+                               post_body_cb,
+                               data);
 }
 
 static void
@@ -732,18 +1155,19 @@ post_send_cb (GObject      *source,
               gpointer      user_data)
 {
     SendMessageData *data = user_data;
+    McpHttpTransport *self = data->transport;
     g_autoptr(GError) error = NULL;
-    g_autoptr(GBytes) response = NULL;
+    g_autoptr(GInputStream) stream = NULL;
+    SoupMessageHeaders *headers;
+    const gchar *content_type;
     guint status;
     SoupMessage *message = data->soup_message;
 
-    response = soup_session_send_and_read_finish (SOUP_SESSION (source), result, &error);
+    stream = soup_session_send_finish (SOUP_SESSION (source), result, &error);
 
-    if (response == NULL)
+    if (stream == NULL)
     {
-        g_task_return_error (data->task, g_steal_pointer (&error));
-        g_object_unref (data->task);
-        send_message_data_free (data);
+        post_finish (data, g_steal_pointer (&error));
         return;
     }
 
@@ -770,53 +1194,63 @@ post_send_cb (GObject      *source,
                              status);
     }
 
+    if (error == NULL && status >= 400)
+    {
+        error = g_error_new (MCP_ERROR, MCP_ERROR_TRANSPORT_ERROR,
+                             "HTTP POST failed with status %u: %s",
+                             status, soup_message_get_reason_phrase (message));
+    }
+
     if (error != NULL)
     {
-        g_task_return_error (data->task, g_steal_pointer (&error));
+        post_finish (data, g_steal_pointer (&error));
+        return;
     }
-    else if (status >= 400)
-    {
-        g_task_return_new_error (data->task, MCP_ERROR, MCP_ERROR_TRANSPORT_ERROR,
-                                  "HTTP POST failed with status %u: %s",
-                                  status, soup_message_get_reason_phrase (message));
-    }
-    else
-    {
-        /* Check if response has JSON that needs to be processed */
-        SoupMessageHeaders *headers;
-        const gchar *content_type;
 
-        headers = soup_message_get_response_headers (message);
-        content_type = soup_message_headers_get_content_type (headers, NULL);
+    headers = soup_message_get_response_headers (message);
+    content_type = soup_message_headers_get_content_type (headers, NULL);
 
-        if (content_type != NULL && g_str_has_prefix (content_type, "application/json"))
+    if (content_type != NULL &&
+        g_ascii_strcasecmp (content_type, "text/event-stream") == 0)
+    {
+        SseStream *sse;
+
+        /*
+         * Streamable HTTP lets a server answer a POST with an event
+         * stream -- the reply, and anything it sends before it -- and
+         * this POST asked for that in its Accept header.  Only an
+         * application/json body used to be read, so such a reply was
+         * dropped and the request waited for ever.  The POST is
+         * delivered now; what the stream carries arrives as messages,
+         * like the GET stream's.
+         */
+        sse = sse_stream_new (self, stream, FALSE);
+        g_ptr_array_add (self->post_streams, sse);
+        sse_stream_ref (sse);
+
+        /* May drop the last reference to the transport, which detaches
+         * the stream. */
+        post_finish (data, NULL);
+
+        if (sse->transport != NULL)
         {
-            /* Parse and emit the response */
-            g_autoptr(JsonParser) parser = NULL;
-            const gchar *response_data;
-            gsize response_len;
-
-            response_data = g_bytes_get_data (response, &response_len);
-
-            if (response_len > 0)
-            {
-                parser = json_parser_new ();
-                if (json_parser_load_from_data (parser, response_data, response_len, NULL))
-                {
-                    JsonNode *root = json_parser_get_root (parser);
-                    if (root != NULL)
-                    {
-                        mcp_transport_emit_message_received (MCP_TRANSPORT (data->transport), root);
-                    }
-                }
-            }
+            sse_stream_read (sse);
         }
-
-        g_task_return_boolean (data->task, TRUE);
+        sse_stream_unref (sse);
+        return;
     }
 
-    g_object_unref (data->task);
-    send_message_data_free (data);
+    if (content_type != NULL &&
+        g_ascii_strcasecmp (content_type, "application/json") == 0)
+    {
+        data->body_stream = g_steal_pointer (&stream);
+        data->body = g_byte_array_new ();
+        post_body_read (data);
+        return;
+    }
+
+    /* 202 Accepted, or anything else with no message in it. */
+    post_finish (data, NULL);
 }
 
 static void
@@ -883,19 +1317,36 @@ mcp_http_transport_send_message_async (McpTransport        *transport,
     soup_message_set_request_body_from_bytes (soup_msg, "application/json", body);
     g_bytes_unref (body);
 
-    data = g_slice_new (SendMessageData);
+    data = g_new0 (SendMessageData, 1);
     data->transport = g_object_ref (self);
     data->task = task;
-    data->message = json_node_copy (message);
     data->soup_message = soup_msg;   /* takes the reference */
     data->credentialed = credentialed;
+    data->cancellable = g_cancellable_new ();
 
-    soup_session_send_and_read_async (self->session,
-                                       soup_msg,
-                                       G_PRIORITY_DEFAULT,
-                                       cancellable,
-                                       post_send_cb,
-                                       data);
+    /* The caller's cancellable is watched through our own, which a
+     * disconnect cancels as well.  An already-cancelled one runs the
+     * handler at once and returns 0. */
+    if (cancellable != NULL)
+    {
+        data->caller = g_object_ref (cancellable);
+        data->caller_handler =
+            g_cancellable_connect (cancellable,
+                                   G_CALLBACK (on_caller_cancelled),
+                                   g_object_ref (data->cancellable),
+                                   g_object_unref);
+    }
+
+    g_ptr_array_add (self->posts, data);
+
+    /* Sent, not sent-and-read: the answer may be an event stream that
+     * stays open, and a JSON one is read under max_message_bytes. */
+    soup_session_send_async (self->session,
+                             soup_msg,
+                             G_PRIORITY_DEFAULT,
+                             data->cancellable,
+                             post_send_cb,
+                             data);
 }
 
 static gboolean
@@ -927,6 +1378,10 @@ mcp_http_transport_dispose (GObject *object)
 
     stop_sse_connection (self);
 
+    /* A POST in flight holds a reference, so none is left by now; the
+     * SSE answers of delivered POSTs do not, and are let go here. */
+    g_ptr_array_set_size (self->post_streams, 0);
+
     if (self->owns_session)
     {
         g_clear_object (&self->session);
@@ -951,9 +1406,8 @@ mcp_http_transport_finalize (GObject *object)
     g_free (self->session_id);
     g_free (self->last_event_id);
 
-    g_string_free (self->sse_event_type, TRUE);
-    g_string_free (self->sse_event_data, TRUE);
-    g_string_free (self->sse_event_id, TRUE);
+    g_ptr_array_unref (self->posts);
+    g_ptr_array_unref (self->post_streams);
 
     G_OBJECT_CLASS (mcp_http_transport_parent_class)->finalize (object);
 }
@@ -992,6 +1446,9 @@ mcp_http_transport_get_property (GObject    *object,
         case PROP_RECONNECT_DELAY:
             g_value_set_uint (value, self->reconnect_delay_ms);
             break;
+        case PROP_MAX_MESSAGE_BYTES:
+            g_value_set_uint64 (value, (guint64) self->max_message_bytes);
+            break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
             break;
@@ -1028,6 +1485,10 @@ mcp_http_transport_set_property (GObject      *object,
             break;
         case PROP_RECONNECT_DELAY:
             mcp_http_transport_set_reconnect_delay (self, g_value_get_uint (value));
+            break;
+        case PROP_MAX_MESSAGE_BYTES:
+            mcp_http_transport_set_max_message_bytes (self,
+                (gsize) MIN (g_value_get_uint64 (value), (guint64) G_MAXSIZE));
             break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
@@ -1101,6 +1562,20 @@ mcp_http_transport_class_init (McpHttpTransportClass *klass)
                            0, G_MAXUINT, 3000,
                            G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 
+    /**
+     * McpHttpTransport:max-message-bytes:
+     *
+     * The cap on one SSE line, one SSE event or one JSON answer to a
+     * POST, in bytes, or 0 for none.
+     */
+    properties[PROP_MAX_MESSAGE_BYTES] =
+        g_param_spec_uint64 ("max-message-bytes",
+                             "Max Message Bytes",
+                             "Cap on one SSE event or JSON answer",
+                             0, G_MAXUINT64,
+                             MCP_HTTP_TRANSPORT_DEFAULT_MAX_MESSAGE_BYTES,
+                             G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
     g_object_class_install_properties (object_class, N_PROPERTIES, properties);
 }
 
@@ -1111,9 +1586,9 @@ mcp_http_transport_init (McpHttpTransport *self)
     self->timeout_seconds = 30;
     self->reconnect_enabled = TRUE;
     self->reconnect_delay_ms = 3000;
-    self->sse_event_type = g_string_new (NULL);
-    self->sse_event_data = g_string_new (NULL);
-    self->sse_event_id = g_string_new (NULL);
+    self->max_message_bytes = MCP_HTTP_TRANSPORT_DEFAULT_MAX_MESSAGE_BYTES;
+    self->posts = g_ptr_array_new ();
+    self->post_streams = g_ptr_array_new_with_free_func (sse_stream_detach);
 }
 
 /* Public API */
@@ -1286,4 +1761,26 @@ mcp_http_transport_get_reconnect_delay (McpHttpTransport *self)
 {
     g_return_val_if_fail (MCP_IS_HTTP_TRANSPORT (self), 0);
     return self->reconnect_delay_ms;
+}
+
+gsize
+mcp_http_transport_get_max_message_bytes (McpHttpTransport *self)
+{
+    g_return_val_if_fail (MCP_IS_HTTP_TRANSPORT (self), 0);
+    return self->max_message_bytes;
+}
+
+void
+mcp_http_transport_set_max_message_bytes (McpHttpTransport *self,
+                                           gsize             max_message_bytes)
+{
+    g_return_if_fail (MCP_IS_HTTP_TRANSPORT (self));
+
+    if (self->max_message_bytes == max_message_bytes)
+    {
+        return;
+    }
+
+    self->max_message_bytes = max_message_bytes;
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_MAX_MESSAGE_BYTES]);
 }

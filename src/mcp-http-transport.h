@@ -25,6 +25,19 @@
 
 G_BEGIN_DECLS
 
+/**
+ * MCP_HTTP_TRANSPORT_DEFAULT_MAX_MESSAGE_BYTES:
+ *
+ * The default cap, in bytes, on one SSE line, one SSE event (all of its
+ * data lines together) and one JSON answer to a POST.
+ *
+ * A server that never ends a line, or never ends an event, would
+ * otherwise make the transport accumulate for ever.  The default is
+ * generous because an MCP tool result may carry a base64 image or
+ * resource; raise it with mcp_http_transport_set_max_message_bytes().
+ */
+#define MCP_HTTP_TRANSPORT_DEFAULT_MAX_MESSAGE_BYTES (16 * 1024 * 1024)
+
 #define MCP_TYPE_HTTP_TRANSPORT (mcp_http_transport_get_type ())
 
 G_DECLARE_FINAL_TYPE (McpHttpTransport, mcp_http_transport, MCP, HTTP_TRANSPORT, GObject)
@@ -120,7 +133,10 @@ SoupSession *mcp_http_transport_get_soup_session (McpHttpTransport *self);
  * @self: an #McpHttpTransport
  * @timeout_seconds: timeout in seconds (0 = no timeout)
  *
- * Sets the request timeout for HTTP requests.
+ * Stores a request timeout.  Nothing applies it: it has never bounded
+ * a request, and a default of 30 seconds applied now would fail a POST
+ * whose answer is a long tool result.  Bound a request with the
+ * #GCancellable given to it.
  */
 void mcp_http_transport_set_timeout (McpHttpTransport *self,
                                       guint             timeout_seconds);
@@ -218,6 +234,38 @@ void mcp_http_transport_set_reconnect_delay (McpHttpTransport *self,
  * Returns: the delay in milliseconds
  */
 guint mcp_http_transport_get_reconnect_delay (McpHttpTransport *self);
+
+/**
+ * mcp_http_transport_get_max_message_bytes:
+ * @self: an #McpHttpTransport
+ *
+ * Gets the cap on one SSE line, one SSE event or one JSON answer.
+ *
+ * Returns: the cap in bytes, or 0 if the transport accumulates without a
+ *   bound
+ */
+gsize mcp_http_transport_get_max_message_bytes (McpHttpTransport *self);
+
+/**
+ * mcp_http_transport_set_max_message_bytes:
+ * @self: an #McpHttpTransport
+ * @max_message_bytes: the cap in bytes, or 0 to remove it
+ *
+ * Sets the cap on one SSE line, one SSE event (its data lines together)
+ * and one JSON answer to a POST.
+ *
+ * On the SSE stream of mcp_transport_connect_async(), a line or event
+ * past the cap emits %MCP_ERROR_INVALID_REQUEST on #McpTransport::error
+ * and moves the transport to %MCP_TRANSPORT_STATE_ERROR without
+ * reconnecting, since the server would send the same event again.  On
+ * the event stream answering a POST it emits the same error and closes
+ * that stream.  A JSON answer past the cap fails the send with
+ * %MCP_ERROR_INVALID_REQUEST.  The bytes are dropped rather than kept.
+ *
+ * Passing 0 removes the bound.  Only do that when the server is trusted.
+ */
+void mcp_http_transport_set_max_message_bytes (McpHttpTransport *self,
+                                               gsize             max_message_bytes);
 
 G_END_DECLS
 
