@@ -91,7 +91,7 @@ endif
 #=============================================================================
 
 PROJECT     := mcp-glib
-VERSION     := 1.0.3
+VERSION     := 1.0.4
 API_VERSION := 1.0
 LICENSE     := AGPLv3
 
