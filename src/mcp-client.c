@@ -54,6 +54,10 @@ struct _McpClient
 
     /* Roots management */
     GList *roots;  /* List of McpRoot* */
+
+    /* Ids of the sampling requests not answered yet that came as numbers:
+     * the signal has only the text, and the answer must have the type */
+    GHashTable *numeric_sampling_ids;
 };
 
 G_DEFINE_TYPE (McpClient, mcp_client, MCP_TYPE_SESSION)
@@ -146,6 +150,7 @@ mcp_client_finalize (GObject *object)
 
     g_free (self->server_instructions);
     g_list_free_full (self->roots, (GDestroyNotify)mcp_root_unref);
+    g_hash_table_unref (self->numeric_sampling_ids);
 
     G_OBJECT_CLASS (mcp_client_parent_class)->finalize (object);
 }
@@ -353,6 +358,8 @@ static void
 mcp_client_init (McpClient *self)
 {
     self->capabilities = mcp_client_capabilities_new ();
+    self->numeric_sampling_ids = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                                        g_free, NULL);
 }
 
 /*
@@ -1257,6 +1264,8 @@ send_message_cb (GObject      *source,
  * send_response:
  * @self: the client
  * @id: the request ID
+ * @id_is_number: whether the request had it as a JSON number, which the
+ *   answer must repeat: a strict server does not match "5" to 5
  * @result_node: the result to send
  *
  * Sends a JSON-RPC response to the server.
@@ -1264,6 +1273,7 @@ send_message_cb (GObject      *source,
 static void
 send_response (McpClient *self,
                const gchar *id,
+               gboolean     id_is_number,
                JsonNode    *result_node)
 {
     g_autoptr(McpResponse) response = NULL;
@@ -1276,6 +1286,7 @@ send_response (McpClient *self,
     }
 
     response = mcp_response_new (id, g_steal_pointer (&result_owned));
+    mcp_response_set_id_is_number (response, id_is_number);
     node = mcp_message_to_json (MCP_MESSAGE (response));
 
     mcp_transport_send_message_async (self->transport, node, NULL,
@@ -1286,6 +1297,7 @@ send_response (McpClient *self,
  * send_error_response:
  * @self: the client
  * @id: the request ID (can be NULL)
+ * @id_is_number: whether the request had it as a JSON number
  * @code: the error code
  * @message: the error message
  * @data: (nullable): additional error data
@@ -1295,6 +1307,7 @@ send_response (McpClient *self,
 static void
 send_error_response (McpClient   *self,
                      const gchar *id,
+                     gboolean     id_is_number,
                      gint         code,
                      const gchar *message,
                      JsonNode    *data)
@@ -1308,6 +1321,7 @@ send_error_response (McpClient   *self,
     }
 
     error_resp = mcp_error_response_new (id, code, message);
+    mcp_error_response_set_id_is_number (error_resp, id_is_number);
     if (data != NULL)
     {
         mcp_error_response_set_data (error_resp, data);
@@ -1371,6 +1385,13 @@ on_state_changed (McpTransport      *transport,
         if (task != NULL)
             g_task_return_new_error (task, MCP_ERROR, MCP_ERROR_CONNECTION_CLOSED,
                                      "Transport closed during initialization");
+    }
+
+    /* What the old connection asked is not the next one's to answer. */
+    if (new_state == MCP_TRANSPORT_STATE_DISCONNECTED ||
+        new_state == MCP_TRANSPORT_STATE_ERROR)
+    {
+        g_hash_table_remove_all (self->numeric_sampling_ids);
     }
 
     if (new_state == MCP_TRANSPORT_STATE_DISCONNECTED)
@@ -2129,10 +2150,12 @@ handle_request (McpClient  *self,
 {
     const gchar *method;
     const gchar *id;
+    gboolean id_is_number;
     JsonNode *params;
 
     method = mcp_request_get_method (request);
     id = mcp_request_get_id (request);
+    id_is_number = mcp_request_get_id_is_number (request);
     params = mcp_request_get_params (request);
 
     if (g_strcmp0 (method, "sampling/createMessage") == 0)
@@ -2152,7 +2175,7 @@ handle_request (McpClient  *self,
 
         if (params == NULL || !JSON_NODE_HOLDS_OBJECT (params))
         {
-            send_error_response (self, id, MCP_ERROR_INVALID_PARAMS,
+            send_error_response (self, id, id_is_number, MCP_ERROR_INVALID_PARAMS,
                                  "Invalid sampling request params", NULL);
             return;
         }
@@ -2163,7 +2186,7 @@ handle_request (McpClient  *self,
         messages_arr = mcp_json_get_array (obj, "messages");
         if (messages_arr == NULL)
         {
-            send_error_response (self, id, MCP_ERROR_INVALID_PARAMS,
+            send_error_response (self, id, id_is_number, MCP_ERROR_INVALID_PARAMS,
                                  "Missing or non-array 'messages' field", NULL);
             return;
         }
@@ -2201,6 +2224,15 @@ handle_request (McpClient  *self,
         /* Parse optional system prompt and max tokens */
         system_prompt = mcp_json_get_string (obj, "systemPrompt");
         max_tokens = mcp_json_get_int (obj, "maxTokens", -1);
+
+        if (id_is_number)
+        {
+            g_hash_table_add (self->numeric_sampling_ids, g_strdup (id));
+        }
+        else
+        {
+            g_hash_table_remove (self->numeric_sampling_ids, id);
+        }
 
         /* Emit signal for application to handle */
         g_signal_emit (self, signals[SIGNAL_SAMPLING_REQUESTED], 0,
@@ -2244,7 +2276,7 @@ handle_request (McpClient  *self,
         result = json_builder_get_root (builder);
         g_object_unref (builder);
 
-        send_response (self, id, result);
+        send_response (self, id, id_is_number, result);
     }
     else if (g_strcmp0 (method, "ping") == 0)
     {
@@ -2258,12 +2290,12 @@ handle_request (McpClient  *self,
         result = json_builder_get_root (builder);
         g_object_unref (builder);
 
-        send_response (self, id, result);
+        send_response (self, id, id_is_number, result);
     }
     else
     {
         /* Unknown method */
-        send_error_response (self, id, MCP_ERROR_METHOD_NOT_FOUND,
+        send_error_response (self, id, id_is_number, MCP_ERROR_METHOD_NOT_FOUND,
                              "Method not found", NULL);
     }
 }
@@ -2499,7 +2531,9 @@ mcp_client_respond_sampling (McpClient         *self,
     g_return_if_fail (result != NULL);
 
     result_node = mcp_sampling_result_to_json (result);
-    send_response (self, request_id, g_steal_pointer (&result_node));
+    send_response (self, request_id,
+                   g_hash_table_remove (self->numeric_sampling_ids, request_id),
+                   g_steal_pointer (&result_node));
 
     mcp_sampling_result_unref (result);
 }
@@ -2524,7 +2558,9 @@ mcp_client_reject_sampling (McpClient   *self,
     g_return_if_fail (request_id != NULL);
     g_return_if_fail (error_message != NULL);
 
-    send_error_response (self, request_id, error_code, error_message, NULL);
+    send_error_response (self, request_id,
+                         g_hash_table_remove (self->numeric_sampling_ids, request_id),
+                         error_code, error_message, NULL);
 }
 
 /* ========================================================================== */
