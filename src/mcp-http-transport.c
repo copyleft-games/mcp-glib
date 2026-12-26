@@ -38,6 +38,10 @@ struct _McpHttpTransport
     gchar *session_id;
     gchar *last_event_id;
 
+    /* Where the server's "endpoint" event said to POST, until the GET
+     * stream it came on ends */
+    gchar *announced_url;
+
     /* Soup session */
     SoupSession *session;
     gboolean owns_session;
@@ -48,6 +52,11 @@ struct _McpHttpTransport
     /* SSE connection */
     SoupMessage *sse_message;
     GCancellable *sse_cancellable;
+
+    /* The GET was refused for want of a session; asked again when a POST's
+     * answer brings one */
+    gboolean sse_wants_session;
+    gboolean sse_sent_session;
 
     /* The GET stream being read.  Its event state is its own (and so is
      * each POST stream's): that state was once three function-level
@@ -95,6 +104,7 @@ static GParamSpec *properties[N_PROPERTIES];
 static void start_sse_connection (McpHttpTransport *self);
 static void stop_sse_connection (McpHttpTransport *self);
 static void schedule_reconnect (McpHttpTransport *self);
+static void retry_sse_with_session (McpHttpTransport *self);
 static void cancel_posts (McpHttpTransport *self);
 
 static void
@@ -218,6 +228,93 @@ add_auth_header (McpHttpTransport *self,
     return credentialed;
 }
 
+/*
+ * take_session_id:
+ * @message: an answered request
+ *
+ * Remembers the session a response names.  A Streamable HTTP server names
+ * it in the answer to the initialize POST, and refuses every later request
+ * that does not repeat it.
+ */
+static void
+take_session_id (McpHttpTransport *self,
+                 SoupMessage      *message)
+{
+    const gchar *session_id;
+
+    session_id = soup_message_headers_get_one (
+        soup_message_get_response_headers (message), "Mcp-Session-Id");
+    if (session_id == NULL || session_id[0] == '\0' ||
+        g_strcmp0 (session_id, self->session_id) == 0)
+    {
+        return;
+    }
+
+    g_free (self->session_id);
+    self->session_id = g_strdup (session_id);
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SESSION_ID]);
+}
+
+static gint
+uri_effective_port (GUri *uri)
+{
+    gint port = g_uri_get_port (uri);
+
+    if (port > 0)
+    {
+        return port;
+    }
+
+    return g_ascii_strcasecmp (g_uri_get_scheme (uri), "https") == 0 ? 443 : 80;
+}
+
+/*
+ * take_endpoint:
+ * @data: the data of an "endpoint" event: a URL, usually relative
+ *
+ * A server of the older HTTP+SSE transport names the URL to POST to, with
+ * the session in its query.  Taken only on the origin that was configured:
+ * the bearer token goes wherever the POSTs go.  A post-endpoint the
+ * application set itself wins.
+ */
+static void
+take_endpoint (McpHttpTransport *self,
+               const gchar      *data)
+{
+    g_autoptr(GUri) base = NULL;
+    g_autoptr(GUri) target = NULL;
+    g_autofree gchar *sse_url = NULL;
+
+    if (self->post_endpoint != NULL && self->post_endpoint[0] != '\0')
+    {
+        return;
+    }
+
+    sse_url = build_url (self, self->sse_endpoint);
+    base = g_uri_parse (sse_url, G_URI_FLAGS_ENCODED, NULL);
+    if (base != NULL)
+    {
+        target = g_uri_parse_relative (base, data, G_URI_FLAGS_ENCODED, NULL);
+    }
+
+    if (target == NULL ||
+        g_uri_get_host (target) == NULL ||
+        g_ascii_strcasecmp (g_uri_get_scheme (target), g_uri_get_scheme (base)) != 0 ||
+        g_ascii_strcasecmp (g_uri_get_host (target), g_uri_get_host (base)) != 0 ||
+        uri_effective_port (target) != uri_effective_port (base))
+    {
+        /* Not an error: the configured URL is still there to try, and a
+         * server behind a proxy may name an address only it knows.  The
+         * URL may carry a session, so it is not repeated here. */
+        g_debug ("Ignored the server's message endpoint: it is not on the "
+                 "server's own origin");
+        return;
+    }
+
+    g_free (self->announced_url);
+    self->announced_url = g_uri_to_string (target);
+}
+
 /* SSE parsing */
 
 static void
@@ -248,7 +345,7 @@ process_sse_event (McpHttpTransport *self,
      * "endpoint" event -- the first thing every MCP SSE server sends --
      * has a URL for its data, not JSON, so parsing it warns on every
      * connection.  Only "message" (the SSE default when no event name is
-     * given) is a JSON-RPC frame.
+     * given) is a JSON-RPC frame.  sse_stream_line() takes the endpoint.
      */
     if (event_type != NULL && g_strcmp0 (event_type, "message") != 0)
     {
@@ -466,6 +563,12 @@ sse_stream_line (SseStream *sse)
                 g_string_truncate (sse->event_data, sse->event_data->len - 1);
             }
 
+            /* Where to POST is the GET stream's to say. */
+            if (sse->main_stream && g_str_equal (sse->event_type->str, "endpoint"))
+            {
+                take_endpoint (self, sse->event_data->str);
+            }
+
             /* Only the GET stream is resumed with Last-Event-ID, so only
              * its ids are remembered. */
             process_sse_event (self,
@@ -658,20 +761,47 @@ sse_stream_read_cb (GObject      *source,
     sse_stream_unref (sse);
 }
 
+/*
+ * One GET in flight.  Cancelling it does not stop its callback, which
+ * comes from the main loop later -- after a disconnect, after another
+ * connect, or after the transport is gone.  It was handed a bare self and
+ * read whatever self->sse_message was by then.
+ */
+typedef struct
+{
+    GWeakRef      transport;
+    GCancellable *cancellable;      /* which attempt this is */
+} SseSendOp;
+
+static void
+sse_send_op_free (SseSendOp *op)
+{
+    g_weak_ref_clear (&op->transport);
+    g_object_unref (op->cancellable);
+    g_free (op);
+}
+
 static void
 sse_send_cb (GObject      *source,
              GAsyncResult *result,
              gpointer      user_data)
 {
-    McpHttpTransport *self = MCP_HTTP_TRANSPORT (user_data);
+    SseSendOp *op = user_data;
+    g_autoptr(McpHttpTransport) self = g_weak_ref_get (&op->transport);
     g_autoptr(GError) error = NULL;
     g_autoptr(GInputStream) stream = NULL;
-    SoupMessageHeaders *response_headers;
-    const gchar *session_id;
+    gboolean current;
     SseStream *sse;
     guint status;
 
     stream = soup_session_send_finish (SOUP_SESSION (source), result, &error);
+
+    current = self != NULL && self->sse_cancellable == op->cancellable;
+    sse_send_op_free (op);
+    if (!current)
+    {
+        return;
+    }
 
     if (stream == NULL)
     {
@@ -679,6 +809,12 @@ sse_send_cb (GObject      *source,
         {
             g_warning ("SSE connection failed: %s", error->message);
             mcp_transport_emit_error (MCP_TRANSPORT (self), error);
+
+            /* An error handler may have disconnected. */
+            if (self->sse_cancellable == NULL)
+            {
+                return;
+            }
 
             if (self->reconnect_enabled)
             {
@@ -713,6 +849,26 @@ sse_send_cb (GObject      *source,
         }
     }
 
+    /*
+     * A Streamable HTTP server may have no GET stream at all, which it
+     * says with a 405, or want the session that only the answer to
+     * initialize brings, which it says with a 400.  Neither is a failure:
+     * the POSTs carry their own answers.  Taken for one, it failed the
+     * initialize that was on its way.
+     */
+    if (status == SOUP_STATUS_METHOD_NOT_ALLOWED ||
+        (status == SOUP_STATUS_BAD_REQUEST && !self->sse_sent_session))
+    {
+        self->sse_wants_session = status == SOUP_STATUS_BAD_REQUEST;
+        g_clear_object (&self->sse_cancellable);
+        g_clear_object (&self->sse_message);
+        set_state (self, MCP_TRANSPORT_STATE_CONNECTED);
+
+        /* It may have come while this was being refused. */
+        retry_sse_with_session (self);
+        return;
+    }
+
     if (status != SOUP_STATUS_OK)
     {
         g_autoptr(GError) http_error = NULL;
@@ -721,6 +877,12 @@ sse_send_cb (GObject      *source,
                                    "SSE connection failed with status %u: %s",
                                    status, soup_message_get_reason_phrase (self->sse_message));
         mcp_transport_emit_error (MCP_TRANSPORT (self), http_error);
+
+        /* An error handler may have disconnected. */
+        if (self->sse_cancellable == NULL)
+        {
+            return;
+        }
 
         if (self->reconnect_enabled)
         {
@@ -734,14 +896,7 @@ sse_send_cb (GObject      *source,
     }
 
     /* Extract session ID from response headers */
-    response_headers = soup_message_get_response_headers (self->sse_message);
-    session_id = soup_message_headers_get_one (response_headers, "Mcp-Session-Id");
-    if (session_id != NULL)
-    {
-        g_free (self->session_id);
-        self->session_id = g_strdup (session_id);
-        g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_SESSION_ID]);
-    }
+    take_session_id (self, self->sse_message);
 
     /* Store stream for reading */
     sse = sse_stream_new (self, stream, TRUE);
@@ -759,11 +914,28 @@ sse_send_cb (GObject      *source,
     sse_stream_unref (sse);
 }
 
+/*
+ * retry_sse_with_session:
+ *
+ * Asks for the GET stream again if it was refused for want of a session
+ * and there is one now.
+ */
+static void
+retry_sse_with_session (McpHttpTransport *self)
+{
+    if (self->sse_wants_session && self->session_id != NULL &&
+        self->state == MCP_TRANSPORT_STATE_CONNECTED)
+    {
+        start_sse_connection (self);
+    }
+}
+
 static void
 start_sse_connection (McpHttpTransport *self)
 {
     g_autofree gchar *url = NULL;
     SoupMessageHeaders *headers;
+    SseSendOp *op;
 
     url = build_url (self, self->sse_endpoint);
 
@@ -794,15 +966,22 @@ start_sse_connection (McpHttpTransport *self)
     }
 
     add_auth_header (self, self->sse_message);
+    self->sse_wants_session = FALSE;
+    self->sse_sent_session = self->session_id != NULL && self->session_id[0] != '\0';
 
+    g_clear_object (&self->sse_cancellable);
     self->sse_cancellable = g_cancellable_new ();
+
+    op = g_new0 (SseSendOp, 1);
+    g_weak_ref_init (&op->transport, self);
+    op->cancellable = g_object_ref (self->sse_cancellable);
 
     soup_session_send_async (self->session,
                               self->sse_message,
                               G_PRIORITY_DEFAULT,
                               self->sse_cancellable,
                               sse_send_cb,
-                              self);
+                              op);
 }
 
 static void
@@ -814,6 +993,8 @@ stop_sse_connection (McpHttpTransport *self)
     {
         sse_stream_detach (g_steal_pointer (&self->sse));
     }
+    g_clear_pointer (&self->announced_url, g_free);
+    self->sse_wants_session = FALSE;
 
     if (self->sse_cancellable != NULL)
     {
@@ -1207,6 +1388,14 @@ post_send_cb (GObject      *source,
         return;
     }
 
+    /* The GET's answer is the later word on the session when both name
+     * one, whichever arrives first. */
+    if (self->session_id == NULL && !data->closed)
+    {
+        take_session_id (self, message);
+        retry_sse_with_session (self);
+    }
+
     headers = soup_message_get_response_headers (message);
     content_type = soup_message_headers_get_content_type (headers, NULL);
 
@@ -1289,7 +1478,9 @@ mcp_http_transport_send_message_async (McpTransport        *transport,
     json_data = json_generator_to_data (generator, NULL);
 
     /* Build URL */
-    url = build_url (self, self->post_endpoint);
+    url = self->announced_url != NULL
+          ? g_strdup (self->announced_url)
+          : build_url (self, self->post_endpoint);
 
     /* Create POST request */
     /*
@@ -1405,6 +1596,7 @@ mcp_http_transport_finalize (GObject *object)
     g_free (self->post_endpoint);
     g_free (self->session_id);
     g_free (self->last_event_id);
+    g_free (self->announced_url);
 
     g_ptr_array_unref (self->posts);
     g_ptr_array_unref (self->post_streams);
@@ -1719,6 +1911,12 @@ mcp_http_transport_set_post_endpoint (McpHttpTransport *self,
 
     g_free (self->post_endpoint);
     self->post_endpoint = g_strdup (endpoint);
+
+    /* Setting one is choosing it over the server's. */
+    if (endpoint != NULL && endpoint[0] != '\0')
+    {
+        g_clear_pointer (&self->announced_url, g_free);
+    }
     g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_POST_ENDPOINT]);
 }
 
