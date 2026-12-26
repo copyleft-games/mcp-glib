@@ -385,7 +385,7 @@ would filter.  No filter was ever written, and =require-auth= defaults to
 =FALSE=, so naming an interface published the server on every network the
 machine was on.  The same applied to the WebSocket server transport.
 
-=NULL= meant every interface until the release after 1.0.5.  A server
+=NULL= meant every interface until 1.1.0.  A server
 that is meant to be reached from the network now has to say so, with
 ="*"= or an address, and should require a token.
 
@@ -505,7 +505,7 @@ unset, a handshake whose =Origin= is not the server's own (as defined for
 the HTTP server transport) is answered =403 Forbidden=; one without an
 =Origin=, which is what a client that is not a browser sends, is taken.
 With =origin= set, the header must be there and equal it.  ="*"= takes
-every origin, which is what =NULL= meant until the release after 1.0.5.
+every origin, which is what =NULL= meant until 1.1.0.
 
 *** Single-Client Model
 Both HTTP and WebSocket server transports follow a single-client model:
