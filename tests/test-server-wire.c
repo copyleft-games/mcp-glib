@@ -313,6 +313,191 @@ test_tasks_cancel_serialises (WireFixture   *fixture,
     g_assert_nonnull (json_object_get_object_member (reply, "result"));
 }
 
+/* Calls the "slow" tool, which leaves a task working. */
+static void
+start_slow_task (WireFixture *fixture,
+                 gint64       id)
+{
+    g_autofree gchar *json = NULL;
+    g_autoptr(JsonParser) parser = NULL;
+
+    json = g_strdup_printf ("{\"jsonrpc\":\"2.0\",\"id\":%" G_GINT64_FORMAT ","
+                            "\"method\":\"tools/call\",\"params\":{\"name\":\"slow\"}}", id);
+    dispatch_json (fixture, json);
+    g_assert_nonnull (pump_for_reply (fixture, id, &parser));
+}
+
+static McpToolResult *
+text_result (const gchar *text)
+{
+    McpToolResult *result = mcp_tool_result_new (FALSE);
+
+    mcp_tool_result_add_text (result, text);
+    return result;
+}
+
+/* A cancelled task became completed when its result came in, and a
+ * completed one could be cancelled, which hid the result. */
+static void
+test_task_ends_once (WireFixture   *fixture,
+                     gconstpointer  user_data)
+{
+    g_autoptr(McpTool) tool = mcp_tool_new ("slow", "Never finishes");
+    g_autoptr(JsonParser) refused = NULL;
+    g_autoptr(JsonParser) fetched = NULL;
+    JsonObject *reply;
+
+    (void) user_data;
+
+    mcp_server_add_async_tool (fixture->server, tool, async_tool_handler, NULL, NULL);
+    start_slow_task (fixture, 4);
+    start_slow_task (fixture, 5);
+
+    g_assert_true (mcp_server_cancel_task (fixture->server, "task-1"));
+    g_assert_false (mcp_server_complete_task (fixture->server, "task-1",
+                                              text_result ("late"), NULL));
+    g_assert_false (mcp_server_fail_task (fixture->server, "task-1", "late"));
+    g_assert_false (mcp_server_update_task_status (fixture->server, "task-1",
+                                                   MCP_TASK_STATUS_WORKING, NULL));
+    g_assert_cmpint (mcp_task_get_status (mcp_server_get_task (fixture->server, "task-1")),
+                     ==, MCP_TASK_STATUS_CANCELLED);
+
+    g_assert_true (mcp_server_complete_task (fixture->server, "task-2",
+                                             text_result ("kept"), NULL));
+    dispatch_json (fixture,
+                   "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tasks/cancel\","
+                   "\"params\":{\"taskId\":\"task-2\"}}");
+    reply = pump_for_reply (fixture, 6, &refused);
+    g_assert_nonnull (reply);
+    g_assert_true (json_object_has_member (reply, "error"));
+
+    dispatch_json (fixture,
+                   "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tasks/result\","
+                   "\"params\":{\"taskId\":\"task-2\"}}");
+    reply = pump_for_reply (fixture, 7, &fetched);
+    g_assert_nonnull (reply);
+    g_assert_true (json_object_has_member (reply, "result"));
+}
+
+static guint
+count_tasks (McpServer *server)
+{
+    GList *tasks = mcp_server_list_tasks (server);
+    guint n = g_list_length (tasks);
+
+    g_list_free_full (tasks, g_object_unref);
+    return n;
+}
+
+/* Finished tasks and their results were kept for as long as the server. */
+static void
+test_finished_tasks_go (WireFixture   *fixture,
+                        gconstpointer  user_data)
+{
+    g_autoptr(McpTool) tool = mcp_tool_new ("slow", "Never finishes");
+    McpToolResult *watched = text_result ("watched");
+    guint i;
+
+    (void) user_data;
+
+    mcp_server_add_async_tool (fixture->server, tool, async_tool_handler, NULL, NULL);
+
+    /* The ttl is counted from the end: a running task is never let go. */
+    start_slow_task (fixture, 1000);
+    mcp_task_set_ttl (mcp_server_get_task (fixture->server, "task-1"), 0);
+    g_assert_cmpuint (count_tasks (fixture->server), ==, 1);
+    g_assert_true (mcp_server_complete_task (fixture->server, "task-1", watched, NULL));
+    g_assert_null (mcp_server_get_task (fixture->server, "task-1"));
+    g_assert_cmpuint (count_tasks (fixture->server), ==, 0);
+
+    /* With no ttl the oldest go once there are 256; task-2 keeps running. */
+    start_slow_task (fixture, 1001);
+    for (i = 3; i < 3 + 256 + 10; i++)
+    {
+        g_autofree gchar *id = g_strdup_printf ("task-%u", i);
+
+        start_slow_task (fixture, 1000 + i);
+        g_ptr_array_set_size (fixture->sent, 0);
+        g_assert_true (mcp_server_complete_task (fixture->server, id,
+                                                 text_result (id), NULL));
+        g_assert_nonnull (mcp_server_get_task (fixture->server, id));
+    }
+    g_assert_cmpuint (count_tasks (fixture->server), ==, 257);
+    g_assert_nonnull (mcp_server_get_task (fixture->server, "task-2"));
+    g_assert_null (mcp_server_get_task (fixture->server, "task-3"));
+}
+
+static GList *
+template_handler (McpServer   *server,
+                  const gchar *uri,
+                  gpointer     user_data)
+{
+    (void) server;
+    (void) user_data;
+
+    return g_list_append (NULL, mcp_resource_contents_new_text (uri, "x", NULL));
+}
+
+/* Everything after a variable was looked for as it stood, braces and all,
+ * so a template with a second variable matched nothing. */
+static void
+test_resource_template_variables (WireFixture   *fixture,
+                                  gconstpointer  user_data)
+{
+    static const struct
+    {
+        const gchar *template;
+        const gchar *uri;
+        gboolean     matches;
+    } cases[] = {
+        { "logs://{date}/{service}", "logs://2026-01-01/web", TRUE },
+        { "logs://{date}/{service}", "logs://2026-01-01/", FALSE },
+        { "logs://{date}/{service}", "logs:///web", FALSE },
+        { "logs://{date}/{service}", "logs://2026-01-01", FALSE },
+        { "a:{x}-{y}.txt", "a:1-2.txt", TRUE },
+        { "a:{x}-{y}.txt", "a:1-2.txt.txt", TRUE },
+        { "a:{x}-{y}.txt", "a:1-2.txt.bak", FALSE },
+        { "a:{x}-{y}.txt", "a:1-.txt", FALSE },
+        { "a:{x}{y}", "a:12", TRUE },
+        { "a:{x}{y}", "a:1", FALSE },
+        { "a:{x}/end", "a:b/end/end", TRUE },
+        { "a:{x}", "a:b/c", TRUE },
+        { "a:{x}", "a:", FALSE },
+        { "a:{x}", "b:c", FALSE },
+        { "a:{x", "a:c", FALSE },
+        { "a:b", "a:b", TRUE },
+        { "a:b", "a:bc", FALSE },
+    };
+    guint i;
+
+    (void) user_data;
+
+    for (i = 0; i < G_N_ELEMENTS (cases); i++)
+    {
+        g_autoptr(McpResourceTemplate) template = NULL;
+        g_autoptr(JsonParser) parser = NULL;
+        g_autofree gchar *own = g_strdup_printf ("%u/%s", i, cases[i].template);
+        g_autofree gchar *json = NULL;
+        JsonObject *reply;
+
+        /* A template cannot be removed, so each case has its own prefix. */
+        template = mcp_resource_template_new (own, "t");
+        mcp_server_add_resource_template (fixture->server, template,
+                                          template_handler, NULL, NULL);
+
+        json = g_strdup_printf ("{\"jsonrpc\":\"2.0\",\"id\":%u,\"method\":\"resources/read\","
+                                "\"params\":{\"uri\":\"%u/%s\"}}", 100 + i, i, cases[i].uri);
+        dispatch_json (fixture, json);
+        reply = pump_for_reply (fixture, 100 + i, &parser);
+        g_assert_nonnull (reply);
+        if (json_object_has_member (reply, "result") != cases[i].matches)
+        {
+            g_error ("%s against %s: expected %s", cases[i].uri, cases[i].template,
+                     cases[i].matches ? "a match" : "no match");
+        }
+    }
+}
+
 /* ========================================================================== */
 /* Members of the wrong JSON type                                             */
 /* ========================================================================== */
@@ -684,6 +869,10 @@ main (int argc, char *argv[])
                test_resources_unsubscribe_serialises);
     WIRE_TEST ("/mcp/server-wire/tasks-cancel-serialises",
                test_tasks_cancel_serialises);
+    WIRE_TEST ("/mcp/server-wire/task-ends-once", test_task_ends_once);
+    WIRE_TEST ("/mcp/server-wire/finished-tasks-go", test_finished_tasks_go);
+    WIRE_TEST ("/mcp/server-wire/resource-template-variables",
+               test_resource_template_variables);
 
     WIRE_TEST ("/mcp/server-wire/tools-call-non-string-name",
                test_tools_call_non_string_name);

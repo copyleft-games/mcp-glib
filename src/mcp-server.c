@@ -178,70 +178,66 @@ uri_matches_template (const gchar *uri,
 {
     const gchar *u;
     const gchar *t;
+    const gchar *brace;
 
     if (uri == NULL || template == NULL)
     {
         return FALSE;
     }
 
-    u = uri;
-    t = template;
-
-    while (*t != '\0')
+    /* The text before the first variable starts the URI. */
+    brace = strchr (template, '{');
+    if (brace == NULL)
     {
-        if (*t == '{')
-        {
-            const gchar *brace_end;
-            const gchar *next_literal;
-
-            /* Find end of variable name */
-            brace_end = strchr (t, '}');
-            if (brace_end == NULL)
-            {
-                /* Invalid template */
-                return FALSE;
-            }
-
-            /* Find the next literal part after the variable */
-            next_literal = brace_end + 1;
-
-            if (*next_literal == '\0')
-            {
-                /* Variable at end of template - match rest of URI if non-empty */
-                return (*u != '\0');
-            }
-
-            /* Find where the next literal starts in the URI */
-            {
-                const gchar *literal_start;
-
-                /* Search for this literal in the remaining URI */
-                literal_start = strstr (u, next_literal);
-                if (literal_start == NULL || literal_start == u)
-                {
-                    /* Variable must match at least one character */
-                    return FALSE;
-                }
-
-                /* Advance past the matched variable content and literal */
-                u = literal_start;
-                t = next_literal;
-            }
-        }
-        else
-        {
-            /* Literal character - must match exactly */
-            if (*u != *t)
-            {
-                return FALSE;
-            }
-            u++;
-            t++;
-        }
+        return strcmp (uri, template) == 0;
+    }
+    if (strncmp (uri, template, (gsize) (brace - template)) != 0)
+    {
+        return FALSE;
     }
 
-    /* Both should be at end */
-    return (*u == '\0');
+    u = uri + (brace - template);
+    t = brace;
+
+    /* @t is at a variable, and @u at the first character it matches. */
+    for (;;)
+    {
+        g_autofree gchar *literal = NULL;
+        const gchar *found;
+
+        t = strchr (t, '}');
+        if (t == NULL || *u == '\0')
+        {
+            /* Invalid template, or a variable with nothing to match */
+            return FALSE;
+        }
+        t++;
+
+        /* The literal is what stands before the *next* variable.  It used
+         * to be the whole rest of the template, braces and all, so a
+         * second variable never matched. */
+        brace = strchr (t, '{');
+        if (brace == NULL)
+        {
+            /* The last literal ends the URI: matched there, not where it
+             * first occurs, or "{name}.txt" refuses "a.txt.txt". */
+            gsize rest = strlen (u);
+            gsize tail = strlen (t);
+
+            return rest > tail && strcmp (u + rest - tail, t) == 0;
+        }
+
+        /* The first place it occurs leaves the most for what follows. */
+        literal = g_strndup (t, (gsize) (brace - t));
+        found = strstr (u + 1, literal);
+        if (found == NULL)
+        {
+            return FALSE;
+        }
+
+        u = found + (brace - t);
+        t = brace;
+    }
 }
 
 /*
@@ -1551,6 +1547,117 @@ send_notification (McpServer   *self,
                                       send_message_cb, NULL);
 }
 
+/* Finished tasks */
+
+/* How many finished tasks a server keeps for tasks/result; the one that
+ * finished first goes first. */
+#define MAX_FINISHED_TASKS (256)
+
+static gboolean
+task_is_finished (McpTask *task)
+{
+    McpTaskStatus status = mcp_task_get_status (task);
+
+    return status == MCP_TASK_STATUS_COMPLETED ||
+           status == MCP_TASK_STATUS_FAILED ||
+           status == MCP_TASK_STATUS_CANCELLED;
+}
+
+/*
+ * task_is_expired:
+ *
+ * The ttl is counted from when the task finished, not from its creation:
+ * a task that ran for longer than its ttl still has a result to fetch.
+ */
+static gboolean
+task_is_expired (McpTask   *task,
+                 GDateTime *now)
+{
+    gint64 ttl = mcp_task_get_ttl (task);
+
+    return ttl >= 0 && task_is_finished (task) &&
+           g_date_time_difference (now, mcp_task_get_last_updated_at (task)) / 1000 >= ttl;
+}
+
+/*
+ * prune_tasks:
+ * @keep_id: (nullable): a task to leave alone, the caller being at work on it
+ *
+ * Lets go of finished tasks, and their results, that are past their ttl or
+ * more than MAX_FINISHED_TASKS.  They were kept until the server went, so
+ * one that ran for days held every result it had ever produced.  Called
+ * where tasks are made, finished and listed; no timer is needed for what
+ * the cap bounds anyway.
+ */
+static void
+prune_tasks (McpServer   *self,
+             const gchar *keep_id)
+{
+    g_autoptr(GDateTime) now = g_date_time_new_now_utc ();
+    GHashTableIter iter;
+    gpointer key;
+    gpointer value;
+    guint finished = 0;
+
+    g_hash_table_iter_init (&iter, self->tasks);
+    while (g_hash_table_iter_next (&iter, &key, &value))
+    {
+        if (!task_is_finished (value))
+        {
+            continue;
+        }
+        if (task_is_expired (value, now) && g_strcmp0 (key, keep_id) != 0)
+        {
+            g_hash_table_remove (self->task_results, key);
+            g_hash_table_iter_remove (&iter);
+            continue;
+        }
+        finished++;
+    }
+
+    while (finished > MAX_FINISHED_TASKS)
+    {
+        const gchar *oldest_id = NULL;
+        GDateTime *oldest = NULL;
+
+        g_hash_table_iter_init (&iter, self->tasks);
+        while (g_hash_table_iter_next (&iter, &key, &value))
+        {
+            GDateTime *updated = mcp_task_get_last_updated_at (value);
+
+            if (task_is_finished (value) && g_strcmp0 (key, keep_id) != 0 &&
+                (oldest == NULL || g_date_time_compare (updated, oldest) < 0))
+            {
+                oldest_id = key;
+                oldest = updated;
+            }
+        }
+        if (oldest_id == NULL)
+        {
+            break;
+        }
+
+        g_hash_table_remove (self->task_results, oldest_id);
+        g_hash_table_remove (self->tasks, oldest_id);
+        finished--;
+    }
+}
+
+/*
+ * lookup_task:
+ *
+ * Returns: (transfer none) (nullable): the task, unless it has expired
+ */
+static McpTask *
+lookup_task (McpServer   *self,
+             const gchar *task_id)
+{
+    g_autoptr(GDateTime) now = g_date_time_new_now_utc ();
+    McpTask *task = g_hash_table_lookup (self->tasks, task_id);
+
+    return task != NULL && !task_is_expired (task, now) ? task : NULL;
+}
+
 /* Request handlers */
 
 static void
@@ -1736,6 +1843,7 @@ handle_tools_call (McpServer  *self,
         mcp_task_set_status_message (task, "Processing");
 
         /* Store task */
+        prune_tasks (self, NULL);
         g_hash_table_insert (self->tasks, g_strdup (task_id), g_object_ref (task));
 
         /* Call async handler */
@@ -1744,10 +1852,14 @@ handle_tools_call (McpServer  *self,
 
         if (tool_result != NULL)
         {
-            /* Handler completed synchronously */
-            mcp_task_set_status (task, MCP_TASK_STATUS_COMPLETED);
-            mcp_task_set_status_message (task, "Completed synchronously");
-            mcp_task_update_timestamp (task);
+            /* Handler completed synchronously, if it has not ended the
+             * task some other way itself */
+            if (!task_is_finished (task))
+            {
+                mcp_task_set_status (task, MCP_TASK_STATUS_COMPLETED);
+                mcp_task_set_status_message (task, "Completed synchronously");
+                mcp_task_update_timestamp (task);
+            }
 
             /* Store result */
             g_hash_table_insert (self->task_results, g_strdup (task_id),
@@ -2617,7 +2729,7 @@ mcp_server_get_task (McpServer   *self,
     g_return_val_if_fail (MCP_IS_SERVER (self), NULL);
     g_return_val_if_fail (task_id != NULL, NULL);
 
-    return g_hash_table_lookup (self->tasks, task_id);
+    return lookup_task (self, task_id);
 }
 
 /*
@@ -2637,6 +2749,7 @@ mcp_server_list_tasks (McpServer *self)
 
     g_return_val_if_fail (MCP_IS_SERVER (self), NULL);
 
+    prune_tasks (self, NULL);
     g_hash_table_iter_init (&iter, self->tasks);
     while (g_hash_table_iter_next (&iter, NULL, &value))
     {
@@ -2685,7 +2798,8 @@ mcp_server_notify_task_status (McpServer *self,
  *
  * Marks a task as completed with the given result.
  *
- * Returns: %TRUE if the task was found and completed
+ * Returns: %TRUE if the task was found and completed; %FALSE if there is no
+ *   such task or it had already finished
  */
 gboolean
 mcp_server_complete_task (McpServer     *self,
@@ -2698,8 +2812,10 @@ mcp_server_complete_task (McpServer     *self,
     g_return_val_if_fail (MCP_IS_SERVER (self), FALSE);
     g_return_val_if_fail (task_id != NULL, FALSE);
 
-    task = g_hash_table_lookup (self->tasks, task_id);
-    if (task == NULL)
+    /* A task ends once: a result that comes after tasks/cancel does not
+     * turn a cancelled task into a completed one. */
+    task = lookup_task (self, task_id);
+    if (task == NULL || task_is_finished (task))
     {
         if (result != NULL)
         {
@@ -2728,6 +2844,8 @@ mcp_server_complete_task (McpServer     *self,
 
     mcp_task_update_timestamp (task);
 
+    prune_tasks (self, task_id);
+
     /* Notify client */
     mcp_server_notify_task_status (self, task);
 
@@ -2742,7 +2860,8 @@ mcp_server_complete_task (McpServer     *self,
  *
  * Marks a task as failed with the given error message.
  *
- * Returns: %TRUE if the task was found and failed
+ * Returns: %TRUE if the task was found and failed; %FALSE if there is no
+ *   such task or it had already finished
  */
 gboolean
 mcp_server_fail_task (McpServer   *self,
@@ -2761,7 +2880,8 @@ mcp_server_fail_task (McpServer   *self,
  *
  * Updates the status of a task and sends a notification.
  *
- * Returns: %TRUE if the task was found and updated
+ * Returns: %TRUE if the task was found and updated; %FALSE if there is no
+ *   such task or it had already finished
  */
 gboolean
 mcp_server_update_task_status (McpServer     *self,
@@ -2774,8 +2894,8 @@ mcp_server_update_task_status (McpServer     *self,
     g_return_val_if_fail (MCP_IS_SERVER (self), FALSE);
     g_return_val_if_fail (task_id != NULL, FALSE);
 
-    task = g_hash_table_lookup (self->tasks, task_id);
-    if (task == NULL)
+    task = lookup_task (self, task_id);
+    if (task == NULL || task_is_finished (task))
     {
         return FALSE;
     }
@@ -2800,7 +2920,8 @@ mcp_server_update_task_status (McpServer     *self,
  *
  * Cancels a running task.
  *
- * Returns: %TRUE if the task was found and cancelled
+ * Returns: %TRUE if the task was found and cancelled; %FALSE if there is no
+ *   such task or it had already finished
  */
 gboolean
 mcp_server_cancel_task (McpServer   *self,
@@ -2811,8 +2932,8 @@ mcp_server_cancel_task (McpServer   *self,
     g_return_val_if_fail (MCP_IS_SERVER (self), FALSE);
     g_return_val_if_fail (task_id != NULL, FALSE);
 
-    task = g_hash_table_lookup (self->tasks, task_id);
-    if (task == NULL)
+    task = lookup_task (self, task_id);
+    if (task == NULL || task_is_finished (task))
     {
         return FALSE;
     }
@@ -2847,7 +2968,7 @@ handle_tasks_get (McpServer  *self,
                              "Missing or non-string taskId", NULL);
         return;
     }
-    task = g_hash_table_lookup (self->tasks, task_id);
+    task = lookup_task (self, task_id);
 
     if (task == NULL)
     {
@@ -2880,13 +3001,21 @@ handle_tasks_result (McpServer  *self,
                              "Missing or non-string taskId", NULL);
         return;
     }
-    task = g_hash_table_lookup (self->tasks, task_id);
+    task = lookup_task (self, task_id);
 
     if (task == NULL)
     {
         send_error_response (self, request,
                              MCP_ERROR_INVALID_PARAMS,
                              "Task not found", NULL);
+        return;
+    }
+
+    if (mcp_task_get_status (task) == MCP_TASK_STATUS_CANCELLED)
+    {
+        send_error_response (self, request,
+                             MCP_ERROR_INVALID_PARAMS,
+                             "Task was cancelled", NULL);
         return;
     }
 
@@ -2936,7 +3065,9 @@ handle_tasks_cancel (McpServer  *self,
     {
         send_error_response (self, request,
                              MCP_ERROR_INVALID_PARAMS,
-                             "Task not found", NULL);
+                             lookup_task (self, task_id) != NULL
+                             ? "Task has already finished" : "Task not found",
+                             NULL);
         return;
     }
 
@@ -2954,6 +3085,7 @@ handle_tasks_list (McpServer  *self,
 
     builder = json_builder_new ();
     json_builder_begin_object (builder);
+    prune_tasks (self, NULL);
     json_builder_set_member_name (builder, "tasks");
     json_builder_begin_array (builder);
 
