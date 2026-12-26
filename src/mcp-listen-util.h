@@ -33,7 +33,7 @@ G_BEGIN_DECLS
  * mcp_server_listen_on_host:
  * @server: the #SoupServer to bind
  * @host: (nullable): the address or name to bind to; %NULL or "" means
- *   every interface, which is the documented default
+ *   loopback only, and "*" every interface
  * @port: the port, or 0 to let the kernel choose
  * @error: (nullable): return location for a #GError
  *
@@ -50,7 +50,9 @@ mcp_server_listen_on_host (SoupServer   *server,
     g_autoptr(GResolver) resolver = NULL;
     GList *addresses;
 
-    if (host == NULL || host[0] == '\0')
+    /* Publishing to the network is asked for by name.  It used to be what
+     * saying nothing meant, with no authentication by default either. */
+    if (g_strcmp0 (host, "*") == 0)
     {
         return soup_server_listen_all (server, port, 0, error);
     }
@@ -58,7 +60,7 @@ mcp_server_listen_on_host (SoupServer   *server,
     /* soup_server_listen_local() binds both loopback families, which is
      * what somebody naming localhost means and what an address literal
      * cannot express. */
-    if (g_strcmp0 (host, "localhost") == 0)
+    if (host == NULL || host[0] == '\0' || g_strcmp0 (host, "localhost") == 0)
     {
         return soup_server_listen_local (server, port, 0, error);
     }

@@ -199,9 +199,11 @@ mcp_http_transport_set_max_reconnect_delay (transport, 30000);  /* ms */
 *** How It Works
 1. *Client→Server*: Messages sent via HTTP POST to ={base-url}{message-endpoint}=
 2. *Server→Client*: Messages received via SSE connection to ={base-url}{sse-endpoint}=
-3. *Session Management*: Session ID returned in initialize response is used for subsequent requests
+3. *Session Management*: the =Mcp-Session-Id= returned with the answer to =initialize=, or with the SSE stream, is sent with every later request. When both name one, the stream's is kept
 4. *Answers to a POST*: the POST's =Accept= is =application/json, text/event-stream=, and both are read. A JSON body is read up to =max-message-bytes= and delivered as one message before the send completes; a body that does not parse, or is over the cap, fails the send (=MCP_ERROR_PARSE_ERROR=, =MCP_ERROR_INVALID_REQUEST=) so the request it answers fails rather than waits. An event stream (Streamable HTTP) completes the send as soon as the headers say 2xx, and every =message= event it carries is delivered like the GET stream's, for as long as the server keeps it open. Before 1.0.3 an event-stream answer was dropped and the request waited for ever.
 5. *Disconnect* abandons every POST still waiting: each send fails with =MCP_ERROR_CONNECTION_CLOSED=, and the event streams answering earlier POSTs are closed, so nothing arrives as a message after a disconnect. A send's own =GCancellable= still ends it with =G_IO_ERROR_CANCELLED=. =McpClient= and =McpServer= retire a request locally when the request's cancellable is cancelled, whatever the transport is doing.
+6. *Servers without an SSE stream*: a =GET= answered 405 means the server offers none, and one answered 400 before there is a session means it wants one first. Neither is an error: the transport is connected, the POSTs carry their own answers, and after a 400 the =GET= is sent again once a session is known.
+7. *The =endpoint= event*: a server of the older HTTP+SSE transport names the URL to POST to. It is used for as long as that stream is open, unless =post-endpoint= is set, which wins. A URL on another origin is ignored, with a debug message, because the =auth-token= goes where the POSTs go.
 
 =timeout= is stored and reported but has never been applied to anything, and is not in 1.0.3: a 30-second default applied to a POST whose answer is a long tool result would fail work that succeeds today. Bound a request with its =GCancellable=.
 
@@ -235,7 +237,7 @@ A request that carries a credential -- the =auth-token=, or the =Mcp-Session-Id=
   blank line between them is what ends an event
 - Only the =message= event (and the SSE default when no event name is
   given) is parsed as a JSON-RPC frame.  The =endpoint= event carries a
-  URL, not JSON
+  URL, not JSON (see How It Works)
 - A frame that does not parse is reported on =McpTransport::error=, not
   logged: the text comes from the peer
 - Each stream accumulates its own event.  Two clients in one process
@@ -296,6 +298,9 @@ mcp_websocket_transport_set_max_reconnect_attempts (transport, 5);
 *** Redirects
 With an =auth-token=, the handshake is sent with =SOUP_MESSAGE_NO_REDIRECT=, for the reason given under the HTTP transport. A handshake answered with a redirect fails the connect with an =MCP_ERROR_TRANSPORT_ERROR= naming the target's origin -- instead of libsoup's "did not accept the WebSocket handshake" -- and the transport does not reconnect.
 
+*** Disconnecting While Connecting
+=mcp_transport_disconnect_async()= during the handshake ends the pending connect with =G_IO_ERROR_CANCELLED=.
+
 *** Custom SoupSession
 For advanced HTTP/proxy configuration:
 
@@ -318,11 +323,11 @@ The HTTP server transport allows an MCP server to accept connections from client
 #+begin_src C
 g_autoptr(McpHttpServerTransport) transport = NULL;
 
-/* Listen on port 8080 */
+/* Listen on port 8080, on loopback */
 transport = mcp_http_server_transport_new (8080);
 
-/* Or with specific host binding */
-transport = mcp_http_server_transport_new_full ("127.0.0.1", 8080);
+/* Or on every interface (require a token, below) */
+transport = mcp_http_server_transport_new_full ("*", 8080);
 #+end_src
 
 *** Configuration
@@ -345,13 +350,14 @@ mcp_http_server_transport_set_tls_certificate (transport, cert);
 | Property          | Type             | Default | Description                                  |
 |-------------------+------------------+---------+----------------------------------------------|
 | =port=            | guint            | 0       | Port to listen on (0 = auto-assign)          |
-| =host=            | gchar*           | NULL    | Address to bind (NULL = all interfaces)      |
+| =host=            | gchar*           | NULL    | Address to bind (NULL = loopback, "*" = all)     |
 | =post-path=       | gchar*           | "/"     | Path for POST requests                       |
 | =sse-path=        | gchar*           | "/sse"  | Path for SSE connections                     |
 | =session-id=      | gchar*           | (auto)  | Current session ID (read-only)               |
 | =require-auth=    | gboolean         | FALSE   | Require Bearer token                         |
 | =auth-token=      | gchar*           | NULL    | Expected Bearer token                        |
 | =tls-certificate= | GTlsCertificate* | NULL    | TLS certificate for HTTPS                    |
+| =allowed-origins= | GStrv            | NULL    | Web origins that may use the server          |
 
 *** Usage with McpServer
 #+begin_src C
@@ -366,8 +372,8 @@ mcp_server_start_async (server, NULL, on_started, NULL);
 =host= is the address the server listens on, and nothing else is
 reachable:
 
-- =NULL= or ="" -- every interface
-- ="localhost"= -- both loopback families
+- =NULL=, ="" or ="localhost"= -- both loopback families
+- ="*"= -- every interface
 - an address literal (="127.0.0.1"=, ="::1"=, ="192.168.1.10"=) -- that
   address only
 - a name -- resolved, and the first address bound; a name that does not
@@ -379,11 +385,47 @@ would filter.  No filter was ever written, and =require-auth= defaults to
 =FALSE=, so naming an interface published the server on every network the
 machine was on.  The same applied to the WebSocket server transport.
 
+=NULL= meant every interface until the release after 1.0.5.  A server
+that is meant to be reached from the network now has to say so, with
+="*"= or an address, and should require a token.
+
+*** Which Web Pages May Connect
+A server on loopback is not private.  Any web page the user opens can send
+requests to it, and by DNS rebinding -- the page's own name is pointed at
+127.0.0.1 after it has loaded -- read the answers as well.  The transport
+therefore answers =403 Forbidden= to:
+
+- a request with an =Origin= that is neither the server's own nor in
+  =allowed-origins=.  The server's own means the same scheme and port, and
+  a host that is an address of the listener, =localhost= on loopback, or
+  the =host= that was set.  =Origin: null= is foreign
+- a request that reached a loopback address with a =Host= that is neither
+  one of those names nor the host of an allowed origin.  This is skipped
+  when =require-auth= is on, since a rebound page has no token
+
+Clients that are not browsers send no =Origin= and are not affected.
+
+#+begin_src C
+/* A web front-end, and a reverse proxy that keeps the public Host */
+const gchar * const origins[] = { "https://app.example.com", NULL };
+mcp_http_server_transport_set_allowed_origins (transport, origins);
+
+/* Everything, as before: only for a server that has other protection */
+const gchar * const any[] = { "*", NULL };
+mcp_http_server_transport_set_allowed_origins (transport, any);
+#+end_src
+
 *** Protocol Details
 1. Client connects to SSE endpoint (GET =/sse=)
 2. Server generates session ID, sends it in =Mcp-Session-Id= header
 3. Client sends JSON-RPC messages via POST to =/= with =Mcp-Session-Id= header
 4. Server sends responses/notifications via SSE stream
+
+A POST is answered with the response to its own request.  Notifications a
+handler sends meanwhile (logging, progress) go to the SSE stream if one is
+open; if not, and the POST's =Accept= includes =text/event-stream=, they
+are sent ahead of the response as an event stream.  A client that accepts
+neither does not get them.
 
 The SSE response is sent with =SOUP_ENCODING_CHUNKED=.  Without it libsoup
 takes the body length at handler return as the =Content-Length= and
@@ -402,11 +444,11 @@ The WebSocket server transport allows an MCP server to accept WebSocket connecti
 #+begin_src C
 g_autoptr(McpWebSocketServerTransport) transport = NULL;
 
-/* Listen on port 8081 */
+/* Listen on port 8081, on loopback */
 transport = mcp_websocket_server_transport_new (8081);
 
-/* Or with host and custom path */
-transport = mcp_websocket_server_transport_new_full ("0.0.0.0", 8081, "/mcp");
+/* Or on every interface, with a custom path */
+transport = mcp_websocket_server_transport_new_full ("*", 8081, "/mcp");
 #+end_src
 
 *** Configuration
@@ -438,10 +480,10 @@ mcp_websocket_server_transport_set_tls_certificate (transport, cert);
 | Property             | Type             | Default | Description                                  |
 |----------------------+------------------+---------+----------------------------------------------|
 | =port=               | guint            | 0       | Port to listen on (0 = auto-assign)          |
-| =host=               | gchar*           | NULL    | Host/address to bind (NULL = all interfaces) |
+| =host=               | gchar*           | NULL    | Address to bind (NULL = loopback, "*" = all) |
 | =path=               | gchar*           | "/"     | WebSocket endpoint path                      |
 | =protocols=          | GStrv            | NULL    | Accepted subprotocols                        |
-| =origin=             | gchar*           | NULL    | Required origin (NULL = any)                 |
+| =origin=             | gchar*           | NULL    | Required origin (NULL = own or none, "*" = any) |
 | =require-auth=       | gboolean         | FALSE   | Require Bearer token                         |
 | =auth-token=         | gchar*           | NULL    | Expected Bearer token                        |
 | =keepalive-interval= | guint            | 30      | Ping interval in seconds (0 = disabled)      |
@@ -456,6 +498,14 @@ g_autoptr(McpWebSocketServerTransport) transport =
 mcp_server_set_transport (server, MCP_TRANSPORT (transport));
 mcp_server_start_async (server, NULL, on_started, NULL);
 #+end_src
+
+*** Which Web Pages May Connect
+Browsers let any page open a WebSocket to any address.  With =origin=
+unset, a handshake whose =Origin= is not the server's own (as defined for
+the HTTP server transport) is answered =403 Forbidden=; one without an
+=Origin=, which is what a client that is not a browser sends, is taken.
+With =origin= set, the header must be there and equal it.  ="*"= takes
+every origin, which is what =NULL= meant until the release after 1.0.5.
 
 *** Single-Client Model
 Both HTTP and WebSocket server transports follow a single-client model:

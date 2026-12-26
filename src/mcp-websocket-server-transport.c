@@ -6,6 +6,7 @@
  */
 #include "mcp-websocket-server-transport.h"
 #include "mcp-listen-util.h"
+#include "mcp-origin-util.h"
 #include "mcp-error.h"
 #undef MCP_COMPILATION
 
@@ -142,7 +143,12 @@ validate_auth (McpWebSocketServerTransport *self,
 }
 
 /*
- * Validate Origin header if required
+ * Validate the Origin header.
+ *
+ * A browser lets any page open a WebSocket anywhere, so with no origin
+ * configured a request that names one other than this listener is
+ * refused; a client that is not a browser names none and goes on.  "*"
+ * accepts everything.  An origin that is set must be sent, and match.
  */
 static gboolean
 validate_origin (McpWebSocketServerTransport *self,
@@ -153,7 +159,15 @@ validate_origin (McpWebSocketServerTransport *self,
 
     if (self->origin == NULL || self->origin[0] == '\0')
     {
-        return TRUE; /* No origin requirement */
+        /* A page always sends Origin on a WebSocket handshake, so Host
+         * adds nothing here. */
+        return mcp_origin_check (msg, NULL, self->host,
+                                 self->tls_certificate != NULL, FALSE);
+    }
+
+    if (g_strcmp0 (self->origin, MCP_ORIGIN_ANY) == 0)
+    {
+        return TRUE;
     }
 
     headers = soup_server_message_get_request_headers (msg);
@@ -420,24 +434,23 @@ mcp_websocket_server_transport_connect_async (McpTransport        *transport,
         soup_server_set_tls_certificate (self->server, self->tls_certificate);
     }
 
-    /* Add WebSocket handler */
+    /* Add WebSocket handler.  The origin is validate_origin()'s: libsoup
+     * knows only "exactly this" and "anything". */
     soup_server_add_websocket_handler (self->server,
                                         self->path,
-                                        self->origin,  /* Required origin (NULL = any) */
+                                        NULL,
                                         self->protocols,
                                         websocket_handler,
                                         self,
                                         NULL);
 
-    /* Add early handler for auth validation */
-    if (self->require_auth || self->origin != NULL)
-    {
-        soup_server_add_early_handler (self->server,
-                                        self->path,
-                                        websocket_auth_callback,
-                                        self,
-                                        NULL);
-    }
+    /* The early handler refuses before the upgrade.  Always there: the
+     * default origin is a check too. */
+    soup_server_add_early_handler (self->server,
+                                    self->path,
+                                    websocket_auth_callback,
+                                    self,
+                                    NULL);
 
     /* Start listening */
     if (!mcp_server_listen_on_host (self->server, self->host, self->port, &error))
@@ -751,7 +764,8 @@ mcp_websocket_server_transport_class_init (McpWebSocketServerTransportClass *kla
     /**
      * McpWebSocketServerTransport:host:
      *
-     * The host/address to bind to. NULL means all interfaces.
+     * The host/address to bind to. NULL means loopback only, and "*" all
+     * interfaces.
      */
     properties[PROP_HOST] =
         g_param_spec_string ("host",
@@ -787,7 +801,8 @@ mcp_websocket_server_transport_class_init (McpWebSocketServerTransportClass *kla
     /**
      * McpWebSocketServerTransport:origin:
      *
-     * The required Origin header value. NULL accepts any origin.
+     * The required Origin header value. NULL accepts a request without
+     * one, or with the listener's own; "*" accepts any origin.
      */
     properties[PROP_ORIGIN] =
         g_param_spec_string ("origin",
