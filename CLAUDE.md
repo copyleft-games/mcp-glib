@@ -214,6 +214,7 @@ make test
 | `test-client-handshake` | The connect task on a failing handshake |
 | `test-stdio-transport` | Framing, the line cap, and teardown with I/O in flight |
 | `test-http-sse` | HTTP/WebSocket: SSE streaming, per-instance event state, overlapping POSTs, event-stream answers to a POST, the size cap on SSE lines, events and JSON answers, POSTs abandoned by a disconnect, host binding |
+| `test-http-peers` | HTTP/WebSocket against real peers: the Origin and Host checks, the default bind, notifications sent while a POST is answered, a Streamable HTTP server's session, `endpoint` and 405/400, connections dropped before they are made |
 | `test-backoff` | Reconnect backoff arithmetic |
 | `test-redirects` | A credentialed request never follows a redirect: the decision, the constructor's policy, then each transport against two loopback servers |
 | `test-deferred-tools` | Deferred tools over a real socket pair: answers later, progress, errors, cancellation, disconnect |
@@ -253,6 +254,15 @@ check-http-constructors`): it fails on a bare `soup_message_new*()`,
 that header stops setting the timer to 0, after
 blanking comments and string literals, and its `--self-test` proves it
 still catches probes. `tests/` is not scanned (loopback servers).
+
+### Server transports: closed by default
+
+`host` NULL binds loopback and `"*"` every interface
+(`src/mcp-listen-util.h`). Both server transports refuse a foreign
+`Origin`, and the HTTP one a foreign `Host` on loopback
+(`src/mcp-origin-util.h`): any web page can reach a local server. The
+opt-outs are explicit: `origin` `"*"` (WebSocket), `allowed-origins`
+(HTTP). A new server transport must call the same two helpers.
 
 ## Example Programs
 

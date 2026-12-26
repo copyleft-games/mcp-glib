@@ -196,6 +196,45 @@ mcp_sampling_message_to_json (McpSamplingMessage *message)
 }
 
 /*
+ * add_content_item:
+ * @item: (nullable): one content block
+ *
+ * Adds a text or image block; anything else is skipped.
+ */
+static void
+add_content_item (McpSamplingMessage *message,
+                  JsonObject         *item)
+{
+    const gchar *type;
+
+    if (item == NULL)
+    {
+        return;
+    }
+
+    type = mcp_json_get_string (item, "type");
+    if (g_strcmp0 (type, "text") == 0)
+    {
+        const gchar *text = mcp_json_get_string (item, "text");
+
+        if (text != NULL)
+        {
+            mcp_sampling_message_add_text (message, text);
+        }
+    }
+    else if (g_strcmp0 (type, "image") == 0)
+    {
+        const gchar *data = mcp_json_get_string (item, "data");
+        const gchar *mime_type = mcp_json_get_string (item, "mimeType");
+
+        if (data != NULL && mime_type != NULL)
+        {
+            mcp_sampling_message_add_image (message, data, mime_type);
+        }
+    }
+}
+
+/*
  * mcp_sampling_message_new_from_json:
  * @node: a #JsonNode containing a message
  * @error: (nullable): return location for a #GError
@@ -239,42 +278,19 @@ mcp_sampling_message_new_from_json (JsonNode  *node,
 
     message = mcp_sampling_message_new (role);
 
-    /* Parse content array */
+    /* Parse content: one block, the form most servers send, or an array */
     content = mcp_json_get_array (obj, "content");
     if (content != NULL)
     {
         len = json_array_get_length (content);
         for (i = 0; i < len; i++)
         {
-            JsonObject *item = mcp_json_array_get_object (content, i);
-            const gchar *type;
-
-            if (item == NULL)
-            {
-                continue;
-            }
-
-            type = mcp_json_get_string (item, "type");
-            if (g_strcmp0 (type, "text") == 0)
-            {
-                const gchar *text = mcp_json_get_string (item, "text");
-
-                if (text != NULL)
-                {
-                    mcp_sampling_message_add_text (message, text);
-                }
-            }
-            else if (g_strcmp0 (type, "image") == 0)
-            {
-                const gchar *data = mcp_json_get_string (item, "data");
-                const gchar *mime_type = mcp_json_get_string (item, "mimeType");
-
-                if (data != NULL && mime_type != NULL)
-                {
-                    mcp_sampling_message_add_image (message, data, mime_type);
-                }
-            }
+            add_content_item (message, mcp_json_array_get_object (content, i));
         }
+    }
+    else
+    {
+        add_content_item (message, mcp_json_get_object (obj, "content"));
     }
 
     return message;
@@ -870,14 +886,39 @@ mcp_sampling_result_new_from_json (JsonNode  *node,
 
     result = mcp_sampling_result_new (role);
 
-    /* Parse content */
+    /* Parse content: one block, or an array whose text blocks are joined */
     {
-        JsonObject *content_obj = mcp_json_get_object (obj, "content");
-        const gchar *text = mcp_json_get_string (content_obj, "text");
+        JsonArray *content = mcp_json_get_array (obj, "content");
 
-        if (text != NULL)
+        if (content != NULL)
         {
-            mcp_sampling_result_set_text (result, text);
+            g_autoptr(GString) joined = g_string_new (NULL);
+            guint i;
+
+            for (i = 0; i < json_array_get_length (content); i++)
+            {
+                JsonObject *item = mcp_json_array_get_object (content, i);
+                const gchar *text = mcp_json_get_string (item, "text");
+
+                if (text != NULL)
+                {
+                    g_string_append (joined, text);
+                }
+            }
+            if (joined->len > 0)
+            {
+                mcp_sampling_result_set_text (result, joined->str);
+            }
+        }
+        else
+        {
+            JsonObject *content_obj = mcp_json_get_object (obj, "content");
+            const gchar *text = mcp_json_get_string (content_obj, "text");
+
+            if (text != NULL)
+            {
+                mcp_sampling_result_set_text (result, text);
+            }
         }
     }
 

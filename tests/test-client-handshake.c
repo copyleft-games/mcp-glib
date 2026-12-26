@@ -242,6 +242,80 @@ test_hostile_sampling_request (HostileFixture *fixture,
                               "error"));
 }
 
+static void
+on_sampling (McpClient           *client,
+             const gchar         *request_id,
+             GList               *messages,
+             McpModelPreferences *preferences,
+             const gchar         *system_prompt,
+             gint64               max_tokens,
+             gpointer             user_data)
+{
+    GString *ids = user_data;
+
+    (void) client;
+    (void) messages;
+    (void) preferences;
+    (void) system_prompt;
+    (void) max_tokens;
+
+    g_string_append_printf (ids, "%s;", request_id);
+}
+
+static void
+assert_last_sent_has (HostileFixture *fixture,
+                      const gchar    *needle)
+{
+    const gchar *last;
+
+    g_assert_cmpuint (fixture->sent->len, >, 0);
+    last = g_ptr_array_index (fixture->sent, fixture->sent->len - 1);
+    g_assert_nonnull (strstr (last, needle));
+}
+
+/*
+ * An answer must repeat the request's id, type included.  The client made
+ * every one a string, so a strict server's ping, roots/list or sampling
+ * request with a numeric id was never answered as far as it could tell.
+ */
+static void
+test_answers_keep_the_id_type (HostileFixture *fixture,
+                               gconstpointer   user_data)
+{
+    g_autoptr(GString) ids = g_string_new (NULL);
+
+    (void) user_data;
+
+    hostile_dispatch (fixture, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}");
+    assert_last_sent_has (fixture, "\"id\":5,");
+    hostile_dispatch (fixture, "{\"jsonrpc\":\"2.0\",\"id\":\"5\",\"method\":\"ping\"}");
+    assert_last_sent_has (fixture, "\"id\":\"5\",");
+    hostile_dispatch (fixture, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"roots/list\"}");
+    assert_last_sent_has (fixture, "\"id\":6,");
+    hostile_dispatch (fixture, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"no/such\"}");
+    assert_last_sent_has (fixture, "\"id\":7,");
+
+    /* Sampling is answered later, by the text the signal gave. */
+    g_signal_connect (fixture->client, "sampling-requested",
+                      G_CALLBACK (on_sampling), ids);
+    hostile_dispatch (fixture, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":"
+                      "\"sampling/createMessage\",\"params\":{\"messages\":[]}}");
+    hostile_dispatch (fixture, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":"
+                      "\"sampling/createMessage\",\"params\":{\"messages\":[]}}");
+    hostile_dispatch (fixture, "{\"jsonrpc\":\"2.0\",\"id\":\"ten\",\"method\":"
+                      "\"sampling/createMessage\",\"params\":{\"messages\":[]}}");
+    g_assert_cmpstr (ids->str, ==, "8;9;ten;");
+
+    mcp_client_reject_sampling (fixture->client, "9", -1, "no");
+    assert_last_sent_has (fixture, "\"id\":9,");
+    mcp_client_respond_sampling (fixture->client, "8",
+                                 mcp_sampling_result_new (MCP_ROLE_ASSISTANT));
+    assert_last_sent_has (fixture, "\"id\":8,");
+    mcp_client_respond_sampling (fixture->client, "ten",
+                                 mcp_sampling_result_new (MCP_ROLE_ASSISTANT));
+    assert_last_sent_has (fixture, "\"id\":\"ten\",");
+}
+
 int
 main (int argc, char *argv[])
 {
@@ -256,6 +330,9 @@ main (int argc, char *argv[])
                 hostile_set_up, test_hostile_tools_list_response, hostile_tear_down);
     g_test_add ("/mcp/client/hostile-sampling-request", HostileFixture, NULL,
                 hostile_set_up, test_hostile_sampling_request, hostile_tear_down);
+
+    g_test_add ("/mcp/client/answers-keep-the-id-type", HostileFixture, NULL,
+                hostile_set_up, test_answers_keep_the_id_type, hostile_tear_down);
 
     return g_test_run ();
 }

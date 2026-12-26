@@ -6,6 +6,7 @@
  */
 #include "mcp-http-server-transport.h"
 #include "mcp-listen-util.h"
+#include "mcp-origin-util.h"
 #include "mcp-error.h"
 #undef MCP_COMPILATION
 
@@ -36,6 +37,7 @@ struct _McpHttpServerTransport
     gboolean require_auth;
     gchar *auth_token;
     GTlsCertificate *tls_certificate;
+    gchar **allowed_origins;
 
     /* Server */
     SoupServer *server;
@@ -50,8 +52,12 @@ struct _McpHttpServerTransport
     /* Transport state */
     McpTransportState state;
 
-    /* Streamable HTTP: pending POST response for inline reply */
+    /* Streamable HTTP: the POST being dispatched, for an inline reply.
+     * pending_post_id is its request's "id" (%NULL for a notification),
+     * and pending_post_events the notifications sent before the reply. */
     SoupServerMessage *pending_post_msg;
+    JsonNode *pending_post_id;
+    GString *pending_post_events;
 };
 
 static void mcp_http_server_transport_iface_init (McpTransportInterface *iface);
@@ -71,6 +77,7 @@ enum
     PROP_REQUIRE_AUTH,
     PROP_AUTH_TOKEN,
     PROP_TLS_CERTIFICATE,
+    PROP_ALLOWED_ORIGINS,
     N_PROPERTIES
 };
 
@@ -290,6 +297,131 @@ on_sse_finished (SoupServerMessage *msg,
 }
 
 /*
+ * copy_request_id:
+ * @root: an inbound frame
+ *
+ * Returns: (transfer full) (nullable): the "id" a reply must carry, or
+ *   %NULL if @root is not a request
+ */
+static JsonNode *
+copy_request_id (JsonNode *root)
+{
+    JsonObject *object;
+
+    if (!JSON_NODE_HOLDS_OBJECT (root))
+    {
+        return NULL;
+    }
+
+    object = json_node_get_object (root);
+    if (!json_object_has_member (object, "method") ||
+        !json_object_has_member (object, "id"))
+    {
+        return NULL;
+    }
+
+    return json_object_dup_member (object, "id");
+}
+
+static void
+clear_pending_post (McpHttpServerTransport *self)
+{
+    self->pending_post_msg = NULL;
+    g_clear_pointer (&self->pending_post_id, json_node_unref);
+    if (self->pending_post_events != NULL)
+    {
+        g_string_free (self->pending_post_events, TRUE);
+        self->pending_post_events = NULL;
+    }
+}
+
+/*
+ * answers_pending_post:
+ * @message: an outbound frame
+ *
+ * Whether @message is the reply the POST being dispatched waits for.  Its
+ * first outbound message used to be taken for that, so a tool that logged
+ * or reported progress answered its caller with the notification, and the
+ * result found nobody.
+ */
+static gboolean
+answers_pending_post (McpHttpServerTransport *self,
+                      JsonNode               *message)
+{
+    JsonObject *object;
+    JsonNode *id;
+
+    if (self->pending_post_msg == NULL || !JSON_NODE_HOLDS_OBJECT (message))
+    {
+        return FALSE;
+    }
+
+    object = json_node_get_object (message);
+    if (json_object_has_member (object, "method"))
+    {
+        return FALSE;
+    }
+
+    /* An error for a frame whose id could not be read has a null one. */
+    id = json_object_get_member (object, "id");
+    if (id == NULL || json_node_is_null (id))
+    {
+        return TRUE;
+    }
+
+    return self->pending_post_id != NULL &&
+           json_node_equal (id, self->pending_post_id);
+}
+
+/*
+ * buffer_pending_event:
+ *
+ * A notification sent while a POST is dispatched, when no GET stream is
+ * open to carry it: kept to go out ahead of the reply, as an event stream,
+ * if the client said it reads one.
+ *
+ * Returns: %TRUE if it was kept
+ */
+static gboolean
+buffer_pending_event (McpHttpServerTransport *self,
+                      JsonNode               *message,
+                      const gchar            *json_data)
+{
+    const gchar *accept;
+    JsonObject *object;
+
+    if (self->pending_post_msg == NULL || self->pending_post_id == NULL ||
+        !JSON_NODE_HOLDS_OBJECT (message))
+    {
+        return FALSE;
+    }
+
+    /* A request to the client needs an answer, which this could not get. */
+    object = json_node_get_object (message);
+    if (!json_object_has_member (object, "method") ||
+        json_object_has_member (object, "id"))
+    {
+        return FALSE;
+    }
+
+    accept = soup_message_headers_get_list (
+        soup_server_message_get_request_headers (self->pending_post_msg), "Accept");
+    if (accept == NULL || strstr (accept, "text/event-stream") == NULL)
+    {
+        return FALSE;
+    }
+
+    if (self->pending_post_events == NULL)
+    {
+        self->pending_post_events = g_string_new (NULL);
+    }
+    g_string_append_printf (self->pending_post_events,
+                            "event: message\ndata: %s\n\n", json_data);
+
+    return TRUE;
+}
+
+/*
  * Handle POST request (client sending message)
  */
 static void
@@ -393,6 +525,7 @@ handle_post_request (SoupServer        *server,
     /* Store pending POST so send_message_async can write the response
      * directly into the HTTP body (streamable HTTP / no SSE client). */
     self->pending_post_msg = msg;
+    self->pending_post_id = copy_request_id (root);
 
     /* Emit message-received signal -- handlers run synchronously,
      * so send_message_async may clear pending_post_msg inline. */
@@ -402,7 +535,11 @@ handle_post_request (SoupServer        *server,
     {
         /* No response was generated synchronously (notification, etc.).
          * Return 202 Accepted -- response may come via SSE later. */
-        self->pending_post_msg = NULL;
+        if (self->pending_post_events != NULL)
+        {
+            g_debug ("Dropped notifications: no client is listening for them");
+        }
+        clear_pending_post (self);
         soup_server_message_set_status (msg, SOUP_STATUS_ACCEPTED, NULL);
     }
 }
@@ -421,6 +558,20 @@ handle_request (SoupServer        *server,
     const gchar *method;
 
     method = soup_server_message_get_method (msg);
+
+    /*
+     * Before anything else: a web page is not a client unless it was
+     * allowed.  Host is left alone when a token is required, since a
+     * rebound page has none and a proxy may keep the public name there.
+     */
+    if (!mcp_origin_check (msg, (const gchar * const *) self->allowed_origins,
+                           self->host, self->tls_certificate != NULL,
+                           !self->require_auth))
+    {
+        g_debug ("Refused a request from a foreign Origin or Host");
+        soup_server_message_set_status (msg, SOUP_STATUS_FORBIDDEN, NULL);
+        return;
+    }
 
     /* Route GET requests to SSE path */
     if (g_strcmp0 (method, "GET") == 0 && g_strcmp0 (path, self->sse_path) == 0)
@@ -577,15 +728,26 @@ mcp_http_server_transport_send_message_async (McpTransport        *transport,
     json_generator_set_root (generator, message);
     json_data = json_generator_to_data (generator, NULL);
 
-    /* Streamable HTTP: if a POST is waiting for an inline response, write
-     * the JSON directly into the HTTP response body instead of SSE. */
-    if (self->pending_post_msg != NULL)
+    /* Streamable HTTP: if a POST is waiting for this response, write the
+     * JSON directly into the HTTP response body instead of SSE -- behind
+     * the notifications that came first, if there were any. */
+    if (answers_pending_post (self, message))
     {
         SoupMessageHeaders *hdrs;
         SoupMessageBody *body;
 
         hdrs = soup_server_message_get_response_headers (self->pending_post_msg);
-        soup_message_headers_replace (hdrs, "Content-Type", "application/json");
+        soup_message_headers_replace (hdrs, "Content-Type",
+                                      self->pending_post_events != NULL
+                                      ? "text/event-stream" : "application/json");
+
+        if (self->pending_post_events != NULL)
+        {
+            g_autofree gchar *reply = g_steal_pointer (&json_data);
+
+            json_data = g_strdup_printf ("%sevent: message\ndata: %s\n\n",
+                                         self->pending_post_events->str, reply);
+        }
 
         body = soup_server_message_get_response_body (self->pending_post_msg);
         soup_message_body_append (body, SOUP_MEMORY_COPY,
@@ -593,8 +755,14 @@ mcp_http_server_transport_send_message_async (McpTransport        *transport,
 
         soup_server_message_set_status (self->pending_post_msg,
                                          SOUP_STATUS_OK, NULL);
-        self->pending_post_msg = NULL;
+        clear_pending_post (self);
 
+        g_task_return_boolean (task, TRUE);
+        return;
+    }
+
+    if (!self->client_connected && buffer_pending_event (self, message, json_data))
+    {
         g_task_return_boolean (task, TRUE);
         return;
     }
@@ -682,6 +850,8 @@ mcp_http_server_transport_finalize (GObject *object)
     g_free (self->sse_path);
     g_free (self->auth_token);
     g_free (self->session_id);
+    g_strfreev (self->allowed_origins);
+    clear_pending_post (self);
 
     G_OBJECT_CLASS (mcp_http_server_transport_parent_class)->finalize (object);
 }
@@ -720,6 +890,9 @@ mcp_http_server_transport_get_property (GObject    *object,
         case PROP_TLS_CERTIFICATE:
             g_value_set_object (value, self->tls_certificate);
             break;
+        case PROP_ALLOWED_ORIGINS:
+            g_value_set_boxed (value, self->allowed_origins);
+            break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
             break;
@@ -757,6 +930,9 @@ mcp_http_server_transport_set_property (GObject      *object,
         case PROP_TLS_CERTIFICATE:
             mcp_http_server_transport_set_tls_certificate (self, g_value_get_object (value));
             break;
+        case PROP_ALLOWED_ORIGINS:
+            mcp_http_server_transport_set_allowed_origins (self, g_value_get_boxed (value));
+            break;
         default:
             G_OBJECT_WARN_INVALID_PROPERTY_ID (object, prop_id, pspec);
             break;
@@ -788,7 +964,8 @@ mcp_http_server_transport_class_init (McpHttpServerTransportClass *klass)
     /**
      * McpHttpServerTransport:host:
      *
-     * The host/address to bind to. NULL means all interfaces.
+     * The host/address to bind to. NULL means loopback only, and "*" all
+     * interfaces.
      */
     properties[PROP_HOST] =
         g_param_spec_string ("host",
@@ -868,6 +1045,19 @@ mcp_http_server_transport_class_init (McpHttpServerTransportClass *klass)
                              "The TLS certificate for HTTPS",
                              G_TYPE_TLS_CERTIFICATE,
                              G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
+    /**
+     * McpHttpServerTransport:allowed-origins:
+     *
+     * The web origins, besides the server's own, whose pages may use it.
+     * See mcp_http_server_transport_set_allowed_origins().
+     */
+    properties[PROP_ALLOWED_ORIGINS] =
+        g_param_spec_boxed ("allowed-origins",
+                            "Allowed Origins",
+                            "Web origins whose pages may use the server",
+                            G_TYPE_STRV,
+                            G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 
     g_object_class_install_properties (object_class, N_PROPERTIES, properties);
 }
@@ -1058,6 +1248,27 @@ mcp_http_server_transport_set_tls_certificate (McpHttpServerTransport *self,
 
     g_set_object (&self->tls_certificate, certificate);
     g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_TLS_CERTIFICATE]);
+}
+
+const gchar * const *
+mcp_http_server_transport_get_allowed_origins (McpHttpServerTransport *self)
+{
+    g_return_val_if_fail (MCP_IS_HTTP_SERVER_TRANSPORT (self), NULL);
+    return (const gchar * const *) self->allowed_origins;
+}
+
+void
+mcp_http_server_transport_set_allowed_origins (McpHttpServerTransport *self,
+                                               const gchar * const    *origins)
+{
+    gchar **copy;
+
+    g_return_if_fail (MCP_IS_HTTP_SERVER_TRANSPORT (self));
+
+    copy = g_strdupv ((gchar **) origins);
+    g_strfreev (self->allowed_origins);
+    self->allowed_origins = copy;
+    g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_ALLOWED_ORIGINS]);
 }
 
 SoupServer *

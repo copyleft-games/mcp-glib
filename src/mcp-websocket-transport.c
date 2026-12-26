@@ -264,16 +264,58 @@ connect_websocket_signals (McpWebSocketTransport *self)
                                                 self);
 }
 
+/*
+ * One handshake in flight.  A cancelled one is still answered, from the
+ * main loop, after disconnect and after dispose: it was handed a bare
+ * self, so dropping a transport while it reconnected had the answer
+ * written into freed memory.  The cancellable says which attempt it is,
+ * since a new one may have started since.
+ */
+typedef struct
+{
+    GWeakRef      transport;
+    GCancellable *cancellable;
+} ConnectOp;
+
+static void
+connect_op_free (ConnectOp *op)
+{
+    g_weak_ref_clear (&op->transport);
+    g_object_unref (op->cancellable);
+    g_free (op);
+}
+
 static void
 websocket_connect_cb (GObject      *source,
                       GAsyncResult *result,
                       gpointer      user_data)
 {
-    McpWebSocketTransport *self = MCP_WEBSOCKET_TRANSPORT (user_data);
+    ConnectOp *op = user_data;
+    g_autoptr(McpWebSocketTransport) self = g_weak_ref_get (&op->transport);
+    g_autoptr(SoupWebsocketConnection) connection = NULL;
     g_autoptr(GError) error = NULL;
+    gboolean current;
 
-    self->connection = soup_session_websocket_connect_finish (SOUP_SESSION (source),
-                                                               result, &error);
+    connection = soup_session_websocket_connect_finish (SOUP_SESSION (source),
+                                                         result, &error);
+    current = self != NULL && self->cancellable == op->cancellable;
+    connect_op_free (op);
+
+    /* Abandoned: stop_websocket_connection() has answered whoever was
+     * waiting, and a connection that came through anyway is nobody's. */
+    if (!current)
+    {
+        if (connection != NULL &&
+            soup_websocket_connection_get_state (connection) == SOUP_WEBSOCKET_STATE_OPEN)
+        {
+            soup_websocket_connection_close (connection,
+                                              SOUP_WEBSOCKET_CLOSE_NORMAL,
+                                              "Disconnecting");
+        }
+        return;
+    }
+
+    self->connection = g_steal_pointer (&connection);
 
     if (self->connection == NULL)
     {
@@ -316,6 +358,12 @@ websocket_connect_cb (GObject      *source,
                 g_clear_object (&self->connect_task);
             }
 
+            /* An error handler may have disconnected. */
+            if (self->cancellable == NULL)
+            {
+                return;
+            }
+
             if (self->reconnect_enabled)
             {
                 schedule_reconnect (self);
@@ -346,6 +394,7 @@ static void
 start_websocket_connection (McpWebSocketTransport *self)
 {
     SoupMessageHeaders *headers;
+    ConnectOp *op;
 
     /*
      * With an auth token the handshake never follows a redirect: libsoup
@@ -392,7 +441,12 @@ start_websocket_connection (McpWebSocketTransport *self)
         soup_message_headers_replace (headers, "Origin", self->origin);
     }
 
+    g_clear_object (&self->cancellable);
     self->cancellable = g_cancellable_new ();
+
+    op = g_new0 (ConnectOp, 1);
+    g_weak_ref_init (&op->transport, self);
+    op->cancellable = g_object_ref (self->cancellable);
 
     soup_session_websocket_connect_async (self->session,
                                            self->handshake_message,
@@ -401,7 +455,7 @@ start_websocket_connection (McpWebSocketTransport *self)
                                            G_PRIORITY_DEFAULT,
                                            self->cancellable,
                                            websocket_connect_cb,
-                                           self);
+                                           op);
 }
 
 static void
@@ -559,6 +613,17 @@ mcp_websocket_transport_disconnect_async (McpTransport        *transport,
     self->reconnect_enabled = FALSE;
 
     stop_websocket_connection (self);
+
+    /* Whoever is still waiting for the connection hears that there will
+     * be none.  The task references the transport, so an unanswered one
+     * kept both alive for ever. */
+    if (self->connect_task != NULL)
+    {
+        g_autoptr(GTask) connect_task = g_steal_pointer (&self->connect_task);
+
+        g_task_return_new_error (connect_task, G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                 "Disconnected before the connection was made");
+    }
 
     set_state (self, MCP_TRANSPORT_STATE_DISCONNECTED);
 

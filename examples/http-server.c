@@ -221,11 +221,11 @@ on_server_started (GObject      *source,
     g_message ("HTTP Server listening on port %u",
                mcp_http_server_transport_get_actual_port (transport));
     g_message ("  POST endpoint: http://%s:%u%s",
-               host ? host : "0.0.0.0",
+               host ? host : "localhost",
                mcp_http_server_transport_get_actual_port (transport),
                mcp_http_server_transport_get_post_path (transport));
     g_message ("  SSE endpoint:  http://%s:%u%s",
-               host ? host : "0.0.0.0",
+               host ? host : "localhost",
                mcp_http_server_transport_get_actual_port (transport),
                mcp_http_server_transport_get_sse_path (transport));
 
@@ -243,7 +243,7 @@ static GOptionEntry entries[] = {
     { "port", 'p', 0, G_OPTION_ARG_INT, &port,
       "Port to listen on (default: 8080, 0 for auto)", "PORT" },
     { "host", 'H', 0, G_OPTION_ARG_STRING, &host,
-      "Host/address to bind to (default: all interfaces)", "HOST" },
+      "Host/address to bind to (default: loopback only; * for all interfaces)", "HOST" },
     { "token", 't', 0, G_OPTION_ARG_STRING, &auth_token,
       "Require Bearer token authentication", "TOKEN" },
     { NULL }

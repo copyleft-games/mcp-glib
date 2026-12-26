@@ -597,7 +597,8 @@ GList *mcp_server_list_tasks (McpServer *self);
  * Marks a task as completed with the given result.
  * This sends a task status notification to the client.
  *
- * Returns: %TRUE if the task was found and completed
+ * Returns: %TRUE if the task was found and completed; %FALSE if there is no
+ *   such task or it had already finished
  */
 gboolean mcp_server_complete_task (McpServer     *self,
                                    const gchar   *task_id,
@@ -613,7 +614,8 @@ gboolean mcp_server_complete_task (McpServer     *self,
  * Marks a task as failed with the given error message.
  * This sends a task status notification to the client.
  *
- * Returns: %TRUE if the task was found and failed
+ * Returns: %TRUE if the task was found and failed; %FALSE if there is no
+ *   such task or it had already finished
  */
 gboolean mcp_server_fail_task (McpServer   *self,
                                const gchar *task_id,
@@ -628,7 +630,8 @@ gboolean mcp_server_fail_task (McpServer   *self,
  *
  * Updates the status of a task and sends a notification.
  *
- * Returns: %TRUE if the task was found and updated
+ * Returns: %TRUE if the task was found and updated; %FALSE if there is no
+ *   such task or it had already finished
  */
 gboolean mcp_server_update_task_status (McpServer     *self,
                                         const gchar   *task_id,
@@ -642,7 +645,8 @@ gboolean mcp_server_update_task_status (McpServer     *self,
  *
  * Cancels a running task.
  *
- * Returns: %TRUE if the task was found and cancelled
+ * Returns: %TRUE if the task was found and cancelled; %FALSE if there is no
+ *   such task or it had already finished
  */
 gboolean mcp_server_cancel_task (McpServer   *self,
                                  const gchar *task_id);

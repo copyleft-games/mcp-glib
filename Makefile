@@ -91,7 +91,7 @@ endif
 #=============================================================================
 
 PROJECT     := mcp-glib
-VERSION     := 1.0.5
+VERSION     := 1.1.0
 API_VERSION := 1.0
 LICENSE     := AGPLv3
 
@@ -133,7 +133,7 @@ ifeq ($(TARGET_PLATFORM),windows)
                       $(TESTDIR)/test-server-transport-integration.c \
                       $(TESTDIR)/test-transport-mock.c $(TESTDIR)/test-integration.c \
                       $(TESTDIR)/test-unix-socket-server.c \
-                      $(TESTDIR)/test-redirects.c
+                      $(TESTDIR)/test-redirects.c $(TESTDIR)/test-http-peers.c
     PLATFORM_CFLAGS := -DMCP_NO_LIBSOUP -DMCP_NO_STDIO_TRANSPORT
 else
     # Linux: SO with versioning, full feature set
@@ -200,7 +200,7 @@ DEPS        := $(OBJS:.o=.d)
 PRIVATE_HDRS := $(SRCDIR)/mcp-json-util.h \
                 $(SRCDIR)/mcp-redirect-util.h \
                 $(SRCDIR)/mcp-request-util.h \
-                $(SRCDIR)/mcp-listen-util.h \
+                $(SRCDIR)/mcp-listen-util.h $(SRCDIR)/mcp-origin-util.h \
                 $(SRCDIR)/mcp-backoff-util.h \
                 $(SRCDIR)/mcp-tool-call-private.h
 

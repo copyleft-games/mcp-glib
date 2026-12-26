@@ -32,7 +32,9 @@ G_DECLARE_FINAL_TYPE (McpWebSocketServerTransport, mcp_websocket_server_transpor
  * mcp_websocket_server_transport_new:
  * @port: the port to listen on (0 = auto-assign)
  *
- * Creates a new WebSocket server transport that listens on all interfaces.
+ * Creates a new WebSocket server transport that listens on loopback.  Use
+ * mcp_websocket_server_transport_new_full() with the host "*" to listen
+ * on every interface.
  *
  * Returns: (transfer full): a new #McpWebSocketServerTransport
  */
@@ -40,7 +42,8 @@ McpWebSocketServerTransport *mcp_websocket_server_transport_new (guint port);
 
 /**
  * mcp_websocket_server_transport_new_full:
- * @host: (nullable): the host/address to bind to (%NULL = all interfaces)
+ * @host: (nullable): the host/address to bind to (%NULL = loopback
+ *   only, "*" = all interfaces)
  * @port: the port to listen on (0 = auto-assign)
  * @path: (nullable): the WebSocket endpoint path (%NULL = "/")
  *
@@ -79,14 +82,15 @@ void mcp_websocket_server_transport_set_port (McpWebSocketServerTransport *self,
  *
  * Gets the host/address binding.
  *
- * Returns: (transfer none) (nullable): the host, or %NULL for all interfaces
+ * Returns: (transfer none) (nullable): the host, or %NULL for loopback only
  */
 const gchar *mcp_websocket_server_transport_get_host (McpWebSocketServerTransport *self);
 
 /**
  * mcp_websocket_server_transport_set_host:
  * @self: an #McpWebSocketServerTransport
- * @host: (nullable): the host/address to bind to
+ * @host: (nullable): the host/address to bind to (%NULL = loopback only,
+ *   "*" = all interfaces)
  *
  * Sets the host/address to bind to. Cannot be changed while connected.
  */
@@ -139,16 +143,22 @@ void mcp_websocket_server_transport_set_protocols (McpWebSocketServerTransport *
  *
  * Gets the required Origin header value.
  *
- * Returns: (transfer none) (nullable): the origin, or %NULL to accept any
+ * Returns: (transfer none) (nullable): the origin, or %NULL when only the
+ *   listener's own origin, or none, is accepted
  */
 const gchar *mcp_websocket_server_transport_get_origin (McpWebSocketServerTransport *self);
 
 /**
  * mcp_websocket_server_transport_set_origin:
  * @self: an #McpWebSocketServerTransport
- * @origin: (nullable): the required Origin header value
+ * @origin: (nullable): the required Origin header value, or "*" for any
  *
  * Sets the required Origin header. If set, clients must send a matching Origin.
+ *
+ * With %NULL, the default, a request that carries an Origin other than the
+ * listener's own is refused, because any web page can open a WebSocket to
+ * a local server.  Clients that are not browsers send no Origin and are
+ * not affected.  "*" accepts every origin, and requests without one.
  */
 void mcp_websocket_server_transport_set_origin (McpWebSocketServerTransport *self,
                                                  const gchar                  *origin);

@@ -222,7 +222,7 @@ on_server_started (GObject      *source,
     actual_port = mcp_websocket_server_transport_get_actual_port (transport);
     g_message ("WebSocket Server listening on port %u", actual_port);
     g_message ("  WebSocket URL: ws://%s:%u%s",
-               host ? host : "0.0.0.0",
+               host ? host : "localhost",
                actual_port,
                mcp_websocket_server_transport_get_path (transport));
 
@@ -243,7 +243,7 @@ static GOptionEntry entries[] = {
     { "port", 'p', 0, G_OPTION_ARG_INT, &port,
       "Port to listen on (default: 8081, 0 for auto)", "PORT" },
     { "host", 'H', 0, G_OPTION_ARG_STRING, &host,
-      "Host/address to bind to (default: all interfaces)", "HOST" },
+      "Host/address to bind to (default: loopback only; * for all interfaces)", "HOST" },
     { "path", 'P', 0, G_OPTION_ARG_STRING, &path,
       "WebSocket endpoint path (default: /)", "PATH" },
     { "token", 't', 0, G_OPTION_ARG_STRING, &auth_token,

@@ -217,6 +217,20 @@ A client awaits the call as usual, or asks for progress with
 =McpClient::progress=.  Unlike =mcp_server_add_async_tool()= (the
 experimental Tasks API) nothing new is asked of the client.
 
+*** Tasks (experimental)
+A tool added with =mcp_server_add_async_tool()= answers with a task the
+client polls (=tasks/get=, =tasks/result=, =tasks/cancel=).
+
+- A task ends once.  =mcp_server_complete_task()=,
+  =mcp_server_fail_task()=, =mcp_server_update_task_status()= and
+  =mcp_server_cancel_task()= return =FALSE= for a task that has already
+  completed, failed or been cancelled, and =tasks/cancel= answers it with
+  an error.
+- A finished task and its result are kept for the task's =ttl=
+  (=mcp_task_set_ttl()=), counted from when it finished, and at most 256
+  finished tasks are kept: past that the one that finished first goes.
+  A task that is still running is never dropped.
+
 ** Adding Resources
 Resources are data that AI clients can read.
 
@@ -249,7 +263,7 @@ readme_handler (McpServer   *server,
 #+end_src
 
 *** Resource Templates
-Resource templates allow dynamic URIs with parameters:
+Resource templates allow dynamic URIs with parameters. A template may have several, as in =logs://{date}/{service}=; each matches at least one character, =/= included, up to the next literal text:
 
 #+begin_src C
 /* Template handler - handles any matching URI */

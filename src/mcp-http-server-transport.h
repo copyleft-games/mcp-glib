@@ -33,7 +33,9 @@ G_DECLARE_FINAL_TYPE (McpHttpServerTransport, mcp_http_server_transport, MCP, HT
  * mcp_http_server_transport_new:
  * @port: the port to listen on (0 = auto-assign)
  *
- * Creates a new HTTP server transport that listens on all interfaces.
+ * Creates a new HTTP server transport that listens on loopback.  Use
+ * mcp_http_server_transport_new_full() with the host "*" to listen on
+ * every interface.
  *
  * Returns: (transfer full): a new #McpHttpServerTransport
  */
@@ -41,7 +43,8 @@ McpHttpServerTransport *mcp_http_server_transport_new (guint port);
 
 /**
  * mcp_http_server_transport_new_full:
- * @host: (nullable): the host/address to bind to (%NULL = all interfaces)
+ * @host: (nullable): the host/address to bind to (%NULL = loopback
+ *   only, "*" = all interfaces)
  * @port: the port to listen on (0 = auto-assign)
  *
  * Creates a new HTTP server transport with specific host binding.
@@ -78,14 +81,15 @@ void mcp_http_server_transport_set_port (McpHttpServerTransport *self,
  *
  * Gets the host/address binding.
  *
- * Returns: (transfer none) (nullable): the host, or %NULL for all interfaces
+ * Returns: (transfer none) (nullable): the host, or %NULL for loopback only
  */
 const gchar *mcp_http_server_transport_get_host (McpHttpServerTransport *self);
 
 /**
  * mcp_http_server_transport_set_host:
  * @self: an #McpHttpServerTransport
- * @host: (nullable): the host/address to bind to
+ * @host: (nullable): the host/address to bind to (%NULL = loopback only,
+ *   "*" = all interfaces)
  *
  * Sets the host/address to bind to. Cannot be changed while connected.
  */
@@ -206,6 +210,38 @@ GTlsCertificate *mcp_http_server_transport_get_tls_certificate (McpHttpServerTra
  */
 void mcp_http_server_transport_set_tls_certificate (McpHttpServerTransport *self,
                                                      GTlsCertificate        *certificate);
+
+/**
+ * mcp_http_server_transport_get_allowed_origins:
+ * @self: an #McpHttpServerTransport
+ *
+ * Gets the web origins, besides the server's own, whose pages may use it.
+ *
+ * Returns: (transfer none) (nullable) (array zero-terminated=1): the
+ *   origins, or %NULL for none
+ */
+const gchar * const *mcp_http_server_transport_get_allowed_origins (McpHttpServerTransport *self);
+
+/**
+ * mcp_http_server_transport_set_allowed_origins:
+ * @self: an #McpHttpServerTransport
+ * @origins: (nullable) (array zero-terminated=1): origins as a browser
+ *   sends them, such as "https://app.example.com"; or "*"
+ *
+ * Sets the web origins whose pages may use the server.
+ *
+ * Any web page the user opens can send requests to a local server, and
+ * with DNS rebinding read the answers.  So a request with an Origin header
+ * is answered 403 unless it names the server itself or one of @origins,
+ * and so is one that reaches a loopback address with a Host that is
+ * neither the server's nor that of one of @origins.  The Host is not
+ * checked when mcp_http_server_transport_set_require_auth() is on.
+ * Clients that are not browsers send no Origin and need no entry.
+ *
+ * An entry "*" switches both checks off.
+ */
+void mcp_http_server_transport_set_allowed_origins (McpHttpServerTransport *self,
+                                                    const gchar * const    *origins);
 
 /**
  * mcp_http_server_transport_get_soup_server:
