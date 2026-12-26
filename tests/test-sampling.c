@@ -72,6 +72,38 @@ test_sampling_message_from_json (void)
     g_assert_cmpint (mcp_sampling_message_get_role (parsed), ==, MCP_ROLE_ASSISTANT);
 }
 
+/* A message's content is one block or an array of them, and so is a
+ * result's; each parser knew one form and read the other as nothing. */
+static void
+test_sampling_content_forms (void)
+{
+    const gchar * const forms[] = {
+        "{\"role\":\"user\",\"model\":\"m\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}",
+        "{\"role\":\"user\",\"model\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}",
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (forms); i++)
+    {
+        g_autoptr(JsonNode) node = json_from_string (forms[i], NULL);
+        g_autoptr(McpSamplingMessage) message = NULL;
+        g_autoptr(McpSamplingResult) result = NULL;
+        JsonArray *content;
+
+        message = mcp_sampling_message_new_from_json (node, NULL);
+        g_assert_nonnull (message);
+        content = mcp_sampling_message_get_content (message);
+        g_assert_cmpuint (json_array_get_length (content), ==, 1);
+        g_assert_cmpstr (json_object_get_string_member (
+                             json_array_get_object_element (content, 0), "text"),
+                         ==, "hi");
+
+        result = mcp_sampling_result_new_from_json (node, NULL);
+        g_assert_nonnull (result);
+        g_assert_cmpstr (mcp_sampling_result_get_text (result), ==, "hi");
+    }
+}
+
 /* McpSamplingResult tests */
 
 static void
@@ -260,6 +292,7 @@ main (int argc, char *argv[])
     g_test_add_func ("/mcp/sampling/message/add-text", test_sampling_message_add_text);
     g_test_add_func ("/mcp/sampling/message/to-json", test_sampling_message_to_json);
     g_test_add_func ("/mcp/sampling/message/from-json", test_sampling_message_from_json);
+    g_test_add_func ("/mcp/sampling/content-forms", test_sampling_content_forms);
 
     /* McpSamplingResult tests */
     g_test_add_func ("/mcp/sampling/result/new", test_sampling_result_new);
